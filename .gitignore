@@ -1,0 +1,17 @@
+/build*/
+/out*/
+/dist*/
+/install/
+/models/
+/CMakeUserPresets.json
+/compile_commands.json
+*.key
+*.log
+*.mp4
+*.part
+*.copying
+*.safetensors
+*.pyt
+*.pth
+__pycache__/
+*.pyc

@@ -1,0 +1,722 @@
+[
+  {
+    "dest": "base/LICENSE",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "LICENSE",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 25277,
+    "sha": null,
+    "git": "26c76452498e6319c4fff97dcd8406903020e43b"
+  },
+  {
+    "dest": "base/NOTICE",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "NOTICE",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 10186,
+    "sha": null,
+    "git": "081860b826f86fb226bba3a152ee453ca5e8e74c"
+  },
+  {
+    "dest": "base/README.md",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "README.md",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 16288,
+    "sha": null,
+    "git": "59446d3aba0fbf270553e831f05fb9667a44c428"
+  },
+  {
+    "dest": "base/SHA256SUMS",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "SHA256SUMS",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 4059,
+    "sha": null,
+    "git": "ba10eeef584a993b92604ed0184d8cdaf1c866be"
+  },
+  {
+    "dest": "base/audio_latent_stats.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "audio_latent_stats.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 672,
+    "sha": "5a8b278f115f7dc8e4ef2a3a6b3e49037e380383d6c8f2d9e715eaa44098ff2d",
+    "git": "01f191f63d67dc1be21eb1eda195507f8c850d8e"
+  },
+  {
+    "dest": "base/model-00001-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00001-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 525632552,
+    "sha": "2abe43148be555e5d1e864135ae74c74a7b8e266e57269f4343d0513311531ec",
+    "git": "857c2b2474851e99e96d26bd3933991f7d02376d"
+  },
+  {
+    "dest": "base/model-00002-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00002-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 719739444,
+    "sha": "c08aec9ee3226e7a6a7c1a2107a0b7ad0ff3d22d8cf516d064f35ac1af8f9f55",
+    "git": "1cd2ffc9fccd42a02914f2a21d5aabafb844d136"
+  },
+  {
+    "dest": "base/model-00003-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00003-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 719739444,
+    "sha": "022cb3c498049f9eaf4b9f2bb4f5501f37a489469b2b64d3d01f314602883055",
+    "git": "faa78c1878eceb2642aa8c34db8240767d5d4842"
+  },
+  {
+    "dest": "base/model-00004-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00004-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851552,
+    "sha": "57b6110be5a40f81d7a93926208569739d2aa7ffce359e7890f5b6c630f8407b",
+    "git": "3f7dff07015c01a00a85d3aee75bfd8dec58b395"
+  },
+  {
+    "dest": "base/model-00005-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00005-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851552,
+    "sha": "e204471de4fcb2852d982f37e48870708eae08d4ebdeceb0cf2bfd70b2b83c3d",
+    "git": "73c5d6d102a1d7614d3466c5b64c75a899a3f6f2"
+  },
+  {
+    "dest": "base/model-00006-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00006-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851552,
+    "sha": "808d8abcecdea8b061420221ba6ab7e9de33b16f9a5278a4fa68ee166ab7c4e0",
+    "git": "f1d10873b9eca67fb6da061cea0c385b2078b412"
+  },
+  {
+    "dest": "base/model-00007-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00007-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851552,
+    "sha": "a05fbff84d565504b72a4fa27c12612a711efe5680ac432eed94d122e8f36649",
+    "git": "3dff5f679c4ff9c4b09f504089dfcda29ac2f8da"
+  },
+  {
+    "dest": "base/model-00008-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00008-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851552,
+    "sha": "a19bcd35b5e3c3f16442e296249f056c27d148ac0f4edeaa540dadd7e2509613",
+    "git": "c28f076ba1fe60b01edfc9079b14f3651e6bed3a"
+  },
+  {
+    "dest": "base/model-00009-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00009-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851552,
+    "sha": "3ebaea09b782a102d86d4299d63047d26b772d7a7393fe75b69aec2514123a79",
+    "git": "73c95ed1260b62b3e50d9d54c6bdc8e7b7bb5d44"
+  },
+  {
+    "dest": "base/model-00010-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00010-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851552,
+    "sha": "8f9ae542bb9563c3537c4a16ddfac52fefd183e34574a91717e8b8a69e1e8bf1",
+    "git": "5c61ec333193f0e1eb0e09cfa6c84f0caf220b75"
+  },
+  {
+    "dest": "base/model-00011-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00011-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851552,
+    "sha": "98968a2e090a86f90db3706d595d6a49365272464fd6f01604dea52c11562c6f",
+    "git": "ff49774c371f5967fe46dfd6b2a2df202d1f3876"
+  },
+  {
+    "dest": "base/model-00012-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00012-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "540fd86d96418058904f86385c039ee35a2fce55d7c43d50fd3ecd6dff0bbba6",
+    "git": "ae7d0bb73f3ad666c1c1f26bf575c394c9a5f0c0"
+  },
+  {
+    "dest": "base/model-00013-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00013-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "e533c335f09087b831faedd787862ab241c66759ec989b666779aa6d1f7bf15f",
+    "git": "27b2714a6d1b9d4415c8b0cb7d195127be9ef71f"
+  },
+  {
+    "dest": "base/model-00014-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00014-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "9b82627d604a5d57663604fc2e7904d9b8de3aa60adecd9ed9774bda4f544eff",
+    "git": "80a449bcce2111c48622632d074155838c2cb04b"
+  },
+  {
+    "dest": "base/model-00015-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00015-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "bb9bf8f46a8c167b4f0b73cf94d6749872c9961a703b9e789ffea48a180e5ce3",
+    "git": "aca365ca4db308f7e258b074867f7b69b4dfbaa4"
+  },
+  {
+    "dest": "base/model-00016-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00016-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "22eb08b4ab0eabedb9bd143147af9f09110d615052bb2798f26741082abc199d",
+    "git": "a083119696ea9de41f3a54fb4f6bee77911b4721"
+  },
+  {
+    "dest": "base/model-00017-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00017-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "5572fc2c23563a9be6b604e08331e22a3a76cbdbf2971beba96a55fbb6d94ad9",
+    "git": "3070296b6ba416880a1d3ffa8c15850d1ed8411a"
+  },
+  {
+    "dest": "base/model-00018-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00018-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "ecb7b8ae00c3f31b25440b38fe4ea118421dd8f6cebe0b1809f179bdb261d1db",
+    "git": "9980a1904f7c97e1be44f1a6275fb6fb26c92b81"
+  },
+  {
+    "dest": "base/model-00019-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00019-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "f4261e09aa3a18bcf8fa25948bcf7bb7435669fa414c54ad9f0f417356037adf",
+    "git": "1048d1698941eb3ae5d79fca397cd2e18ea2641c"
+  },
+  {
+    "dest": "base/model-00020-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00020-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "babb7c8907015fc2c1b85cf07b602e9c4d9c2cfb9ec8dfa378b2d7b15532473c",
+    "git": "0f58d2efec8130365208752df5d4c35787f72192"
+  },
+  {
+    "dest": "base/model-00021-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00021-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "75e1a9705de728764c782faafa1509ce7786bbc5cc24d5c731598e0c5df3fdd0",
+    "git": "01f96469edfd1e3d1eb568335bb59776a83a9eee"
+  },
+  {
+    "dest": "base/model-00022-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00022-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "35a0250b4dbb4da705a5253c4ed68802d22902bc54040d4f8118ceada92215ea",
+    "git": "8b8dc6cc44f0db33bea9401eed8ec6f68febedba"
+  },
+  {
+    "dest": "base/model-00023-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00023-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "6c4a354abfcbe9973c5f7160e4ddc5f70af93bee033dd0eb5841f45b44392e3e",
+    "git": "2264e3bd777d28be5803f11f7d910b68521f7a0f"
+  },
+  {
+    "dest": "base/model-00024-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00024-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "379067f5a2fecfde000d1594a554dc40f2f071696ceb14ebfd08067cd076dd3a",
+    "git": "c91370fc9a468628d456ec3c38ceac83fcaa308b"
+  },
+  {
+    "dest": "base/model-00025-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00025-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "3e48ef666552d5ddbc6b20ff5928cfaa3b0a8d6cd382bffb5e81c86e84eda078",
+    "git": "e7490a8311e301406c2e4530e0397210a67cc8d4"
+  },
+  {
+    "dest": "base/model-00026-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00026-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "82755722362678e7c18de72cdd558fb0affa983e6d25b4c5a8d6c8eb1032ecec",
+    "git": "f6f589261a269ffbd14a019f61d82c6c6440986d"
+  },
+  {
+    "dest": "base/model-00027-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00027-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "b43bcf08ab74fd98becc2cb87a0e7e8d3f04b5acfefa6945a1362f9253a593b0",
+    "git": "e19a9ff6097feb0ae0b2043f7c43d18c6399a6cb"
+  },
+  {
+    "dest": "base/model-00028-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00028-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "4ca420467bf39f1e87f579830c10b64d02f97d6cbe4c89578481570fce3c3610",
+    "git": "b71aa16071a2d5904ebc4192ad7d56c2d77714a5"
+  },
+  {
+    "dest": "base/model-00029-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00029-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "c72a627d8ff6f7976901add6b1e6afb15a75491a1330f49d6b1f0145e684ef93",
+    "git": "d9e28ee96301d4358812d47d3ecf5372cc7c68bb"
+  },
+  {
+    "dest": "base/model-00030-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00030-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "0c55730dbcd8df4d7551ade7eb448b419dabe8b3d5ba38f2d16a4238362ca4c2",
+    "git": "2971aa9e3857c53101ada39255a7c3880a4fc161"
+  },
+  {
+    "dest": "base/model-00031-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00031-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "334cc336f8a58e2e3f9ed83a2121f6953ef271c2f3ca097e17dbd5c85fc6a9a6",
+    "git": "3aab24e0e8d9081217ed6c71c49906840ca0dff0"
+  },
+  {
+    "dest": "base/model-00032-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00032-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "c0b1dc00f0c35dec24076ef87611ef90383c6e9f0ecbcbbf9b91f2b0ebc58d1a",
+    "git": "f230fe8225cd85697006173a7a62962538ef81be"
+  },
+  {
+    "dest": "base/model-00033-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00033-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "598d969233fbbd06c9e02920a7fd83a00d63a354fa34ff6d0c5babd1c292ba4d",
+    "git": "3f034ef22bb392c3014f97b398c1346cfcd3e828"
+  },
+  {
+    "dest": "base/model-00034-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00034-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "9ff14752bd88e59825e5ec635e41346ec0bd6f91cd51303d0d0a5ed0d4e47402",
+    "git": "4fc0c6abcd1912ebef41613eb58d55609dcdb80b"
+  },
+  {
+    "dest": "base/model-00035-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00035-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "9f4bc5fbee0030c1f4ebd242709310e9e3877dc500854c63c235983d3f975c08",
+    "git": "e03f061b3ed7eca36c9c5e7747d675fd043b0c99"
+  },
+  {
+    "dest": "base/model-00036-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00036-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "4c43cfb767d424bd0ec2cc2fe73e096593e7703dd410e93af2f45986a8d15016",
+    "git": "8152336b35aa1f13996438f16bdd5bb1fa8c9877"
+  },
+  {
+    "dest": "base/model-00037-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00037-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "95c9675c2a30656601ff45492a5acc0903f4cd6ac002df669133f36d06ce09f4",
+    "git": "2cf820402ff01743c2b3e4f213f96f50320a67a3"
+  },
+  {
+    "dest": "base/model-00038-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00038-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "539f6e31637baad47bb6f38992ad64f053efafc31f9d9d1f849f1ea74ea98370",
+    "git": "153de6a801227ab5bfce9415c22a1ab36d86bd35"
+  },
+  {
+    "dest": "base/model-00039-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00039-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 7467851600,
+    "sha": "8edbdf7c837131f2c79cca9f35fdf853fe2db0988fe88bcaca9801e968ff7bed",
+    "git": "408e7ff64965ad1e285f6f29031603aea9da9b32"
+  },
+  {
+    "dest": "base/model-00040-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00040-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 719739468,
+    "sha": "41c5caaed2aee6707e2d209c3e553a33adef913709d4189019866a7d0c8952a4",
+    "git": "3dc5bd168c67d254aafdbaa2240906dff9e63e73"
+  },
+  {
+    "dest": "base/model-00041-of-00041.safetensors",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model-00041-of-00041.safetensors",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 719739468,
+    "sha": "b8410c7d6d55fcb5dd79f67731a5902ed067b6c7c9e91775534db7def11a6f26",
+    "git": "2aef641920beab62fd5236f68fb90cce34530805"
+  },
+  {
+    "dest": "base/model.safetensors.index.json",
+    "repo": "mesmertech/MAGI-2-NVFP4",
+    "path": "model.safetensors.index.json",
+    "rev": "95c0f349df0df9356a58e0f1babaa47ace4782fa",
+    "size": 176407,
+    "sha": null,
+    "git": "eb5877f60f43b283f3fd4e12a5173c5f707a454f"
+  },
+  {
+    "dest": "turbo_vae/LICENSE",
+    "repo": "sand-ai/MAGI-2-TurboVAED",
+    "path": "LICENSE",
+    "rev": "e71461270f40d2d3f0105961213ba959e06d668b",
+    "size": 25277,
+    "sha": null,
+    "git": "26c76452498e6319c4fff97dcd8406903020e43b"
+  },
+  {
+    "dest": "turbo_vae/NOTICE",
+    "repo": "sand-ai/MAGI-2-TurboVAED",
+    "path": "NOTICE",
+    "rev": "e71461270f40d2d3f0105961213ba959e06d668b",
+    "size": 10186,
+    "sha": null,
+    "git": "081860b826f86fb226bba3a152ee453ca5e8e74c"
+  },
+  {
+    "dest": "turbo_vae/README.md",
+    "repo": "sand-ai/MAGI-2-TurboVAED",
+    "path": "README.md",
+    "rev": "e71461270f40d2d3f0105961213ba959e06d668b",
+    "size": 2256,
+    "sha": null,
+    "git": "9ea199c3f3d179c2e99b91bf9a32335bc3bbfa80"
+  },
+  {
+    "dest": "turbo_vae/config.json",
+    "repo": "sand-ai/MAGI-2-TurboVAED",
+    "path": "config.json",
+    "rev": "e71461270f40d2d3f0105961213ba959e06d668b",
+    "size": 700,
+    "sha": null,
+    "git": "dbf87cd6297bc7aa911fc4e00b7b0f38bf3e8157"
+  },
+  {
+    "dest": "turbo_vae/model.safetensors",
+    "repo": "sand-ai/MAGI-2-TurboVAED",
+    "path": "model.safetensors",
+    "rev": "e71461270f40d2d3f0105961213ba959e06d668b",
+    "size": 428501176,
+    "sha": "7cb0c2478cbfa51d34634a290cbb17b4f8225708370d0f21d3f468d20c542b94",
+    "git": "08451e5ca1d3edfafc904faef94fd0291c7b7740"
+  },
+  {
+    "dest": "ear_vae/LICENSE",
+    "repo": "earlab/EAR_VAE",
+    "path": "LICENSE",
+    "rev": "5950873f1bca6d105fb873af8b68f43b05380093",
+    "size": 11357,
+    "sha": null,
+    "git": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64"
+  },
+  {
+    "dest": "ear_vae/config.json",
+    "repo": "earlab/EAR_VAE",
+    "path": "config.json",
+    "rev": "5950873f1bca6d105fb873af8b68f43b05380093",
+    "size": 890,
+    "sha": null,
+    "git": "dbaece898e9243beb44dcb5ac72ab8b4aacdec7f"
+  },
+  {
+    "dest": "ear_vae/config/ear_vae_v2.json",
+    "repo": "earlab/EAR_VAE",
+    "path": "config/ear_vae_v2.json",
+    "rev": "5950873f1bca6d105fb873af8b68f43b05380093",
+    "size": 666,
+    "sha": null,
+    "git": "d5977c80f7e8b1a12232cb39f484e6b21c9b4803"
+  },
+  {
+    "dest": "ear_vae/pretrained_weight/ear_vae_44k.pyt",
+    "repo": "earlab/EAR_VAE",
+    "path": "pretrained_weight/ear_vae_44k.pyt",
+    "rev": "5950873f1bca6d105fb873af8b68f43b05380093",
+    "size": 591453838,
+    "sha": "0362dc7e96566869747dbe079b0a6d71c090b0a3a5d5077779e7be17c096d9d5",
+    "git": "0892795da8b91a23acfe4859978895b7cd046b99"
+  },
+  {
+    "dest": "vae/Wan2.2_VAE.pth",
+    "repo": "Wan-AI/Wan2.2-TI2V-5B",
+    "path": "Wan2.2_VAE.pth",
+    "rev": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+    "size": 2818839170,
+    "sha": "20eb789667fa5e60e7516bf509512f6cb61f01b0aa0695eadaea930c13892b36",
+    "git": "2264ad59a1f3be73cf56ff0dcf7d0a8e06efe8ed"
+  },
+  {
+    "dest": "text_encoder/LICENSE",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "LICENSE",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 11343,
+    "sha": null,
+    "git": "1d5180a42f1c3383ba7c7bd0a50f0837ef0168df"
+  },
+  {
+    "dest": "text_encoder/README.md",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "README.md",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 92447,
+    "sha": null,
+    "git": "700582c8f888653dcfd400ecc164585f7a0ed705"
+  },
+  {
+    "dest": "text_encoder/chat_template.jinja",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "chat_template.jinja",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 7756,
+    "sha": null,
+    "git": "a585dec894e63da457d9440ec6aa7caa16d20860"
+  },
+  {
+    "dest": "text_encoder/config.json",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "config.json",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 4134,
+    "sha": null,
+    "git": "bde2be7f34a16fcdf78b9050319cdb330a15fecd"
+  },
+  {
+    "dest": "text_encoder/generation_config.json",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "generation_config.json",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 244,
+    "sha": null,
+    "git": "85b45ab4f3a24f95a061c5260559471a259187cc"
+  },
+  {
+    "dest": "text_encoder/merges.txt",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "merges.txt",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 3353259,
+    "sha": null,
+    "git": "a494e019ca1502219fd0128658b979e5f05ae8e8"
+  },
+  {
+    "dest": "text_encoder/model.safetensors-00001-of-00011.safetensors",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "model.safetensors-00001-of-00011.safetensors",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 5263851872,
+    "sha": "9019228d172c87d5603266c2d56672d119e838facffa164de803a1ebf0d716d2",
+    "git": "3d43db9217ab37dd98ffc864cac0628641633649"
+  },
+  {
+    "dest": "text_encoder/model.safetensors-00002-of-00011.safetensors",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "model.safetensors-00002-of-00011.safetensors",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 5347741440,
+    "sha": "890ef00c920b01c1c02755088c8d8ca5cdd6a1faa2a9a729eecd00857648b411",
+    "git": "2cca8a780a8602f99b58db80f3d34c444cd67a8c"
+  },
+  {
+    "dest": "text_encoder/model.safetensors-00003-of-00011.safetensors",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "model.safetensors-00003-of-00011.safetensors",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 5347741504,
+    "sha": "8aca03689ad0717fb91455809a6670eecca818bea8c0b6bd3a591a8807cc3223",
+    "git": "f7c4fe50d44b55058318a0020eb646bab1966e5b"
+  },
+  {
+    "dest": "text_encoder/model.safetensors-00004-of-00011.safetensors",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "model.safetensors-00004-of-00011.safetensors",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 5347741504,
+    "sha": "20f539430c60fa611b3522b8408749a080b63f1fe034e551a6539ef864ca079a",
+    "git": "447d9f5abb31c8c8b9f32dbaa3925a29f3514dc8"
+  },
+  {
+    "dest": "text_encoder/model.safetensors-00005-of-00011.safetensors",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "model.safetensors-00005-of-00011.safetensors",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 5347741504,
+    "sha": "57a0c074c654f05fc2d6b5112eeec387ac04986e928e42f502993e69aa03a49d",
+    "git": "c34f6ff50ffdd8c70572b06e9528b289cb7615af"
+  },
+  {
+    "dest": "text_encoder/model.safetensors-00006-of-00011.safetensors",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "model.safetensors-00006-of-00011.safetensors",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 5347741504,
+    "sha": "cfa4e6fbfc600854ef6c8e5465d0a1e43832a64b5e539f1e880333e3b1086703",
+    "git": "930fbf2ed75722779a7a063141cd2e8c8ba856e4"
+  },
+  {
+    "dest": "text_encoder/model.safetensors-00007-of-00011.safetensors",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "model.safetensors-00007-of-00011.safetensors",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 5347741496,
+    "sha": "d426963325b2319cb9e1442bc8b89b9a7748a8f7a907aa4041c11531cda6b014",
+    "git": "5157a50a2a303023bcee932ae7353dab1dfd6ae1"
+  },
+  {
+    "dest": "text_encoder/model.safetensors-00008-of-00011.safetensors",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "model.safetensors-00008-of-00011.safetensors",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 5368714128,
+    "sha": "fe60dbb9d25354c4eb2a9a59d9b1afd07741c8bebab5870f5eea6eadb4cf9a06",
+    "git": "495a19d935745a822c305c1598cd718e9c4820b2"
+  },
+  {
+    "dest": "text_encoder/model.safetensors-00009-of-00011.safetensors",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "model.safetensors-00009-of-00011.safetensors",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 5347745520,
+    "sha": "71a153d882242734a1fc7e000734727f00f6ec8ca70b044f5e44fcf97736ef8f",
+    "git": "9f7839ce1aa5b6e5f5adb8d48d6808ec91507c1b"
+  },
+  {
+    "dest": "text_encoder/model.safetensors-00010-of-00011.safetensors",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "model.safetensors-00010-of-00011.safetensors",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 5347749200,
+    "sha": "146745698b9f21940e2982beb1816a0eef3b80d77ab9cd884695b9a08c2697eb",
+    "git": "68c89236caa9f661cddd19e728c0666a029e0a33"
+  },
+  {
+    "dest": "text_encoder/model.safetensors-00011-of-00011.safetensors",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "model.safetensors-00011-of-00011.safetensors",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 2148512760,
+    "sha": "d947ce7483c4109b55039f1359f4494d22390cf123568100abd89816802f097d",
+    "git": "82c72b2b06aab1ffd1b0e9618afb4b7ee2bfbc0b"
+  },
+  {
+    "dest": "text_encoder/model.safetensors.index.json",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "model.safetensors.index.json",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 126601,
+    "sha": null,
+    "git": "a7726bc7355fa586dd0c55f3b4adc410461e9318"
+  },
+  {
+    "dest": "text_encoder/preprocessor_config.json",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "preprocessor_config.json",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 390,
+    "sha": null,
+    "git": "2ea84a437d448ff71b08df68fdd949d5cc4ebb64"
+  },
+  {
+    "dest": "text_encoder/tokenizer.json",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "tokenizer.json",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 12807982,
+    "sha": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+    "git": "a73a846725794819aa6e1c9e97d8dc9671c2006d"
+  },
+  {
+    "dest": "text_encoder/tokenizer_config.json",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "tokenizer_config.json",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 16710,
+    "sha": null,
+    "git": "eda48d3e75a8e59a8479ee4ec8b37f76e711d9c1"
+  },
+  {
+    "dest": "text_encoder/video_preprocessor_config.json",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "video_preprocessor_config.json",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 385,
+    "sha": null,
+    "git": "3ba673a5ad7d4d13f54155ecd38b2a94a6dac8fe"
+  },
+  {
+    "dest": "text_encoder/vocab.json",
+    "repo": "Qwen/Qwen3.5-27B",
+    "path": "vocab.json",
+    "rev": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size": 6722759,
+    "sha": null,
+    "git": "0aa0ce0658d60ac4a5d609f4eadb0e8e43514176"
+  }
+]
