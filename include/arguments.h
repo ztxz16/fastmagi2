@@ -5,7 +5,7 @@
 
 namespace magi::cli {
 constexpr const char *engineHelp =
-    "--device 0 --expert-gpus 1 --cpu-heads 0..16|auto --cpu-threads N --stream-weights";
+    "--device 0 --expert-gpus 1 --cpu-heads 0..16|auto --cpu-threads N --stream-weights --ssd-cache GiB|auto";
 
 template <class T> T number(const string &s) {
     std::istringstream in(s);
@@ -39,7 +39,10 @@ template <class F> bool parse(int argc, char **argv, Options &o, F extra) {
             o.cpuHeads = o.autoHeads ? 0 : number<int>(v);
         } else if (k == "--cpu-threads")
             o.cpuThreads = number<int>(v);
-        else
+        else if (k == "--ssd-cache") {
+            o.ssdCacheGiB = v == "auto" ? -1 : number<int>(v);
+            require(v == "auto" || o.ssdCacheGiB >= 0, "--ssd-cache expects auto or nonnegative GiB");
+        } else
             extra(k, v);
     }
     return true;

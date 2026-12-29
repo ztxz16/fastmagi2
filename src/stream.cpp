@@ -1,25 +1,26 @@
 #include "device.cuh"
 #include "host.h"
 #include "placement.h"
+#include "disk_reader.h"
 #include <array>
 #include <optional>
 #include <set>
 #include <sched.h>
-#include <cerrno>
-#include <fcntl.h>
 #include <chrono>
-#include <condition_variable>
 #include <fstream>
 #include <future>
-#include <mutex>
-#include <thread>
 #include <unistd.h>
 #include <sys/mman.h>
 
 namespace magi {
 namespace {
-constexpr int layers = 36, heads = 16, width = 512;
-constexpr size_t GiB = 1ULL << 30;
+constexpr int heads = 16, width = 512;
+using stream::Clock;
+using stream::DiskReader;
+using stream::Event;
+using stream::GiB;
+using stream::hostBudget;
+using stream::layers;
 constexpr size_t gateBytes = 256ULL * 4096 * 512 / 2, downBytes = gateBytes / 2;
 constexpr size_t globalBytes = 256 * sizeof(float);
 constexpr size_t perHead = (gateBytes + downBytes) * 9 / 8 + 2 * globalBytes;
@@ -28,34 +29,6 @@ constexpr const char *expertMatrices[] = {"W_gate_up.weight", "W_gate_up.weight_
 string prefix(int i) {
     return "block.layers." + std::to_string(i + 2) + ".mlp.moe_mlp.";
 }
-using Clock = std::chrono::steady_clock;
-
-size_t counter(const char *file, const string &target) {
-    std::ifstream f(file);
-    string k;
-    size_t n;
-    while (f >> k >> n) {
-        if (k == target)
-            return n;
-        f.ignore(4096, '\n');
-    }
-    return 0;
-}
-size_t hostBudget() {
-    size_t avail = counter("/proc/meminfo", "MemAvailable:") * 1024;
-    // Respect both v1 and v2 memory limits. The mapped file cache is reclaimable.
-    for (bool v2 : {true, false}) {
-        std::ifstream f(v2 ? "/sys/fs/cgroup/memory.max" : "/sys/fs/cgroup/memory/memory.limit_in_bytes");
-        size_t limit;
-        if (f >> limit) {
-            auto used = v2 ? counter("/sys/fs/cgroup/memory.stat", "anon")
-                           : counter("/sys/fs/cgroup/memory/memory.stat", "total_rss");
-            avail = std::min(avail, limit - std::min(limit, used));
-        }
-    }
-    return avail;
-}
-
 // Register the existing read-only file mapping once per shard. No extra
 // CPU copy of the checkpoint. Drivers without read-only support use pageable H2D.
 struct Registrations {
@@ -102,76 +75,14 @@ struct Registrations {
     }
 };
 
-struct Event {
-    cudaEvent_t ev{};
-    Event() { GPU(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming)); }
-    ~Event() { cudaEventDestroy(ev); }
-};
 struct Transfer {
     cudaStream_t stream{};
     Transfer() { GPU(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking)); }
     ~Transfer() { cudaStreamDestroy(stream); }
 };
-// Small-memory path. A background reader alternates two pinned buffers.
-// Account for safetensors payloads that begin or end within a disk block.
-struct DiskReader {
-    static constexpr size_t block = 4096, chunk = 16ULL << 20;
-    struct Page {
-        Event free;
-        U *storage = nullptr;
-        Page() { GPU(cudaMallocHost(&storage, chunk + block)); }
-        ~Page() { cudaFreeHost(storage); }
-        U *data() { return reinterpret_cast<U *>((uintptr_t(storage) + block - 1) & ~(block - 1)); }
-    } pages[2];
-    size_t index = 0;
-    bool direct = true;
-    void copy(const Tensor &t, size_t skip, size_t bytes, U *dst, cudaStream_t stream) {
-        struct File {
-            int fd;
-            ~File() {
-                if (fd >= 0)
-                    close(fd);
-            }
-        } file{-1};
-        auto buffered = [&] {
-            if (file.fd >= 0)
-                close(file.fd);
-            file.fd = open(t.path.c_str(), O_RDONLY | O_CLOEXEC);
-            require(file.fd >= 0, "cannot reopen " + t.path.string());
-            if (direct)
-                fprintf(stderr, "direct I/O unavailable, using bounded buffered reads\n");
-            direct = false;
-        };
-        if (direct)
-            file.fd = open(t.path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
-        if (file.fd < 0)
-            buffered();
-        size_t pos = t.data - static_cast<const char *>(t.file.get()) + skip;
-        while (bytes) {
-            Page &page = pages[index++ % 2];
-            GPU(cudaEventSynchronize(page.free.ev));
-            auto data = page.data();
-            size_t padding = pos % block, count = std::min(bytes, chunk - padding);
-            size_t len = (count + padding + block - 1) / block * block;
-            ssize_t got;
-            do {
-                got = pread(file.fd, data, len, pos - padding);
-                if (got < 0 && direct && (errno == EINVAL || errno == EOPNOTSUPP)) {
-                    buffered();
-                    continue;
-                }
-                if (got >= 0 || errno != EINTR)
-                    break;
-            } while (true);
-            require(got >= ssize_t(count + padding), "short expert read: " + t.path.string());
-            GPU(cudaMemcpyAsync(dst, data + padding, count, cudaMemcpyHostToDevice, stream));
-            GPU(cudaEventRecord(page.free.ev, stream));
-            pos += count;
-            dst += count;
-            bytes -= count;
-        }
-    }
-};
+struct Shard;
+using Worker = stream::TaskThread<Shard>;
+
 struct Slot {
     Buf<U> bytes;
     Event ready, consumed;
@@ -182,8 +93,9 @@ size_t workspaceBytes(int rows) {
     return 5 * GiB + size_t(rows) * 160000 + size_t(std::min(rows, 24576)) * 112000;
 }
 void uploadHeads(const Checkpoint &ck, int layer, int first, int n, Slot &s, cudaStream_t stream,
-                 DiskReader *disk) {
+                 DiskReader *disk, bool resident = false) {
     U *dst = s.bytes.p;
+    auto bank = disk ? disk->begin(layer, resident) : nullptr;
     const auto p = prefix(layer);
     auto copy = [&](const string &name, size_t len) {
         auto &t = ck.at(p + name);
@@ -191,7 +103,7 @@ void uploadHeads(const Checkpoint &ck, int layer, int first, int n, Slot &s, cud
         auto start = dst;
         dst += len * n;
         if (disk)
-            disk->copy(t, first * len, n * len, start, stream);
+            disk->copy(*bank, t, first * len, n * len, start, start - s.bytes.p);
         else
             GPU(cudaMemcpyAsync(start, t.data + first * len, n * len, cudaMemcpyHostToDevice, stream));
         return start;
@@ -199,13 +111,17 @@ void uploadHeads(const Checkpoint &ck, int layer, int first, int n, Slot &s, cud
     auto &a = s.slice;
     a.first = first;
     a.count = n;
-    a.gate = copy("W_gate_up.weight", gateBytes);
+    // The host tier covers the prefix of the bank. Give precedence to
+    // scales (always required), then to the finer-grained W2 reads.
     a.gateScale = copy("W_gate_up.weight_scale", gateBytes / 8);
-    a.down = copy("W_down.weight", downBytes);
     a.downScale = copy("W_down.weight_scale", downBytes / 8);
+    a.down = copy("W_down.weight", downBytes);
+    a.gate = copy("W_gate_up.weight", gateBytes);
     a.gateGlobal = reinterpret_cast<float *>(copy("W_gate_up.weight_scale_2", globalBytes));
     a.downGlobal = reinterpret_cast<float *>(copy("W_down.weight_scale_2", globalBytes));
     require(dst == s.bytes.p + s.bytes.n, "weight bank size");
+    if (disk)
+        disk->flush(*bank, stream);
 }
 struct Shard {
     std::unique_ptr<DeviceSession> secondary;
@@ -249,7 +165,7 @@ struct Shard {
             slots = 0;
         }
         if (o.streamWeights)
-            disk = std::make_unique<DiskReader>();
+            disk = std::make_unique<DiskReader>(device, o.expertGpus);
         banks = std::make_unique<Slot[]>(cached + slots);
         for (int i = 0; i < cached + slots; i++)
             banks[i].bytes = Buf<U>(bank);
@@ -260,7 +176,8 @@ struct Shard {
         GPU(cudaStreamSynchronize(nullptr));
         fprintf(stderr, "GPU %d heads [%d,%d), %d cached layers, %d transfer slots\n", device, first, first + n,
                 cached, slots);
-        stage(0);
+        if (!disk)
+            stage(0);
     }
     ~Shard() {
         if (pending.valid())
@@ -272,7 +189,7 @@ struct Shard {
         // Spread resident layers throughout the loop. Only streamed layers
         // alternate between transfer slots.
         int pos = layer * cached / layers;
-        if ((layer + 1) * cached / layers != pos)
+        if (stream::resident(layer, cached, layers))
             return banks[pos];
         return banks[cached + (layer - pos) % slots];
     }
@@ -281,7 +198,7 @@ struct Shard {
         if (s.layer == layer)
             return;
         if (disk) {
-            pending = std::async(std::launch::async, [this, layer] {
+            pending = disk->prefetch.submit([this, layer] {
                 GPU(cudaSetDevice(device));
                 load(layer);
             });
@@ -292,7 +209,7 @@ struct Shard {
         auto &s = slot(layer);
         auto stream = upload.stream;
         GPU(cudaStreamWaitEvent(stream, s.consumed.ev));
-        uploadHeads(ck, layer, first, n, s, stream, disk.get());
+        uploadHeads(ck, layer, first, n, s, stream, disk.get(), stream::resident(layer, cached, layers));
         s.layer = layer;
         GPU(cudaEventRecord(s.ready.ev, stream));
     }
@@ -304,6 +221,11 @@ struct Shard {
         int next = (layer + 1) % layers;
         bool more = ++iteration < steps * layers;
         GPU(cudaStreamWaitEvent(nullptr, s.ready.ev));
+        if (disk && iteration % layers == 0) {
+            fprintf(stderr, "GPU %d step %d expert reads %.3f GiB, RAM hits %.3f GiB\n", device,
+                    iteration / layers, double(disk->diskBytes) / GiB, double(disk->ramBytes) / GiB);
+            disk->diskBytes = disk->ramBytes = 0;
+        }
         if (more && &slot(next) != &s)
             stage(next);
         if (first) {
@@ -323,46 +245,6 @@ struct Shard {
     }
 };
 
-// A persistent thread keeps the secondary GPU's stream and cuBLAS handle
-// alive across layers. Only the split and merged activations cross devices.
-struct Worker {
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool stop = false;
-    std::packaged_task<void()> task;
-    std::unique_ptr<Shard> shard;
-    std::thread worker;
-    Worker()
-        : worker([this] {
-              std::unique_lock lock(mutex);
-              for (;;) {
-                  cv.wait(lock, [&] { return stop || task.valid(); });
-                  if (!task.valid())
-                      break;
-                  auto fn = std::move(task);
-                  lock.unlock();
-                  fn();
-                  lock.lock();
-              }
-              shard.reset();
-          }) {}
-    std::future<void> submit(std::function<void()> fn) {
-        std::lock_guard lock(mutex);
-        require(!task.valid(), "busy expert worker");
-        task = std::packaged_task<void()>(std::move(fn));
-        auto result = task.get_future();
-        cv.notify_one();
-        return result;
-    }
-    ~Worker() {
-        {
-            std::lock_guard lock(mutex);
-            stop = true;
-        }
-        cv.notify_one();
-        worker.join();
-    }
-};
 int physicalCores() {
     cpu_set_t mask;
     int limit = 256;
@@ -463,6 +345,7 @@ int tune(const Checkpoint &ck, const Options &o, int rows, const B *x, Worker &w
 }
 } // namespace
 void validatePlacement(const Options &o) {
+    require(o.ssdCacheGiB >= -1, "invalid SSD cache budget");
     int devices = 0;
     GPU(cudaGetDeviceCount(&devices));
     require(o.device >= 0 && o.device < devices && o.expertGpus >= 1 && o.expertGpus <= devices - o.device &&
@@ -517,11 +400,10 @@ struct ExpertPipeline::Impl {
         if (!o.cpuThreads)
             o.cpuThreads = o.autoHeads ? physicalCores() : 32;
         size_t budget = hostBudget();
-        streaming = o.streamWeights || (budget && budget < layers * heads * perHead + 16 * GiB);
+        streaming = o.streamWeights || o.ssdCacheGiB >= 0 || budget < layers * heads * perHead + stream::reserve;
         o.streamWeights = streaming;
         if (streaming)
-            fprintf(stderr, "streaming weights, available host %.2f GiB, 32 MiB staging per expert GPU\n",
-                    double(budget) / GiB);
+            fprintf(stderr, "streaming weights, available host %.2f GiB\n", double(budget) / GiB);
         if (!streaming && o.cpuHeads < heads)
             pinned.prepare(ck, o.device, o.steps);
         cacheBackbone(ck, o, rows);
@@ -557,10 +439,23 @@ struct ExpertPipeline::Impl {
             GPU(cudaDeviceCanAccessPeer(&b, o.device + rank, o.device));
             splitAttention &= a && b;
             auto &w = workers.emplace_back(std::make_unique<Worker>());
-            w->submit([&, rank] { w->shard = std::make_unique<Shard>(ck, o, rank, rows); }).get();
+            w->submit([&, rank] { w->state = std::make_unique<Shard>(ck, o, rank, rows); }).get();
             received.emplace_back(size_t(rows) * width * ((heads - o.cpuHeads) / o.expertGpus));
         }
         primary = std::make_unique<Shard>(ck, o, 0, rows);
+        if (streaming) {
+            size_t count = layers - primary->cached;
+            for (auto &w : workers)
+                count += layers - w->state->cached;
+            size_t budget = stream::cacheBudget(hostBudget(), o.ssdCacheGiB, steps);
+            size_t bytes = stream::perBank(budget, count, primary->n * perHead);
+            fprintf(stderr, "expert RAM cache %.3f GiB across %zu streamed banks\n", double(count * bytes) / GiB,
+                    count);
+            parallel([&](Shard &s, int) {
+                s.disk->capacity = bytes;
+                s.stage(0);
+            });
+        }
     }
     template <typename F> void parallel(F fn) {
         GPU(cudaStreamSynchronize(nullptr));
@@ -569,7 +464,7 @@ struct ExpertPipeline::Impl {
         std::exception_ptr error;
         try {
             for (size_t j = 0; j < workers.size(); j++)
-                ready.emplace_back(workers[j]->submit([this, j, &fn] { fn(*workers[j]->shard, j + 1); }));
+                ready.emplace_back(workers[j]->submit([this, j, &fn] { fn(*workers[j]->state, j + 1); }));
             fn(*primary, 0);
         } catch (...) {
             error = std::current_exception();

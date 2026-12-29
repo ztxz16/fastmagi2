@@ -39,6 +39,7 @@ struct Options {
     int width = 896, height = 512, steps = 16, device = 0;
     int expertGpus = 1, cpuHeads = 0, cpuThreads = 0;
     bool streamWeights = false, autoHeads = false;
+    int ssdCacheGiB = -1; // automatic, otherwise cap the host tier of the disk reader
     double seconds = 5, fps = 12.5;
     uint64_t seed = 42;
     std::function<void(const string &, int)> progress;
