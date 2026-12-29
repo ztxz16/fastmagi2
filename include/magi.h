@@ -37,6 +37,7 @@ struct Checkpoint {
 struct Options {
     string path, prompt, image, output = "clip.mp4";
     int width = 896, height = 512, steps = 16, device = 0;
+    bool streamWeights = false;
     double seconds = 5, fps = 12.5;
     uint64_t seed = 42;
     std::function<void(const string &, int)> progress;
@@ -50,5 +51,32 @@ struct Layout {
     int outputFrames() const { return 1 + 4 * (frames - 1) + tail; }
     vector<float> angles() const;
 };
+struct Latents {
+    vector<float> video, audio;
+};
+// A request owns a device session on each GPU thread. Destroy it after
+// the last device allocation on that thread, including on cancellation.
+struct DeviceSession {
+    explicit DeviceSession(int device);
+    DeviceSession(const DeviceSession &) = delete;
+    DeviceSession &operator=(const DeviceSession &) = delete;
+    ~DeviceSession();
+
+  private:
+    int id;
+};
+void validatePlacement(const Options &);
+void generate(const Options &);
 Checkpoint loadVae(const fs::path &, bool);
+vector<unsigned char> readImage(const Options &);
+vector<float> encodeImage(const fs::path &, const Layout &, const vector<unsigned char> &);
+vector<float> encode(const fs::path &, const string &);
+Latents denoise(const fs::path &, const Layout &, const vector<float> &, const Options &);
+vector<unsigned char> decodeVideo(const fs::path &, const Layout &, const vector<float> &);
+vector<float> decodeAudio(const fs::path &, const Layout &, const vector<float> &);
+void writeVideo(const Options &, const Layout &, const vector<unsigned char> &, const vector<float> &);
+#ifdef MAGI_SELF_TESTS
+void selftest();
+void testAttention();
+#endif
 } // namespace magi

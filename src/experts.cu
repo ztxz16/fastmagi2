@@ -1,0 +1,287 @@
+#include "device.cuh"
+#include <cuda_fp8.h>
+#if CUDART_VERSION >= 12080
+#include <cuda_fp4.h>
+#endif
+namespace magi {
+namespace {
+struct Packed {
+    const U *w, *s;
+    const float *g;
+    int rows, in;
+};
+#if CUDART_VERSION < 12080 || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
+__device__ inline float e2m1(int a) {
+    const float v[8] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
+    return a & 8 ? -v[a & 7] : v[a & 7];
+}
+#endif
+__device__ inline float scale8(U x) {
+    return __half2float(__nv_cvt_fp8_to_halfraw(x, __NV_E4M3));
+}
+// The Comfy NVFP4 encoding has even columns in the high nibble. Scale
+// blocks are tiled separately for each matrix, including each expert.
+// A thread expands one complete group of sixteen values. This reuses
+// the block scale and issues two aligned 128-bit stores per group.
+__global__ void unpack(Packed p, int start, B *y, size_t pairs) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pairs / 8)
+        return;
+    const unsigned groups = p.in / 16;
+    unsigned j = i + unsigned(start) * p.rows * groups;
+    unsigned row = j / groups, col = j % groups;
+    unsigned tile = row / 128 * (groups / 4) + col / 4;
+    unsigned offset = tile * 512 + (row % 32) * 16 + (row / 32 % 4) * 4 + col % 4;
+    float s = scale8(p.s[offset]) * p.g[row / p.rows];
+    uint2 bytes = reinterpret_cast<const uint2 *>(p.w)[j];
+#pragma unroll
+    for (int halfIndex = 0; halfIndex < 2; ++halfIndex) {
+        unsigned raw = halfIndex ? bytes.y : bytes.x;
+        alignas(16) __nv_bfloat162 block[4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            U v = raw >> (8 * t);
+#if CUDART_VERSION >= 12080 && __CUDA_ARCH__ >= 1000
+            auto vals = __half22float2(__nv_cvt_fp4x2_to_halfraw2(v, __NV_E2M1));
+            block[t] = __floats2bfloat162_rn(s * vals.y, s * vals.x);
+#else
+            block[t] = __floats2bfloat162_rn(s * e2m1(v >> 4), s * e2m1(v & 15));
+#endif
+        }
+        reinterpret_cast<uint4 *>(y)[i * 2 + halfIndex] = *reinterpret_cast<const uint4 *>(block);
+    }
+}
+Buf<B> expandProjection(const Checkpoint &ck, const string &name, int n, int k) {
+    const auto &w = ck.at(name + ".weight");
+    const auto &scale = ck.at(name + ".weight_scale");
+    require(w.shape == vector<int>{n, k / 2} && n % 128 == 0 && k % 64 == 0, "NVFP4 matrix shape " + name);
+    w.check("U8", size_t(n) * k / 2);
+    scale.check("F8_E4M3", size_t(n) * k / 16);
+    auto data = upload<U>(w), scales = upload<U>(scale);
+    auto global = read<float>(ck, name + ".weight_scale_2", 1);
+    Buf<B> result(size_t(n) * k);
+    unpack<<<grid(result.n / 16), 256>>>({data.p, scales.p, global.p, n, k}, 0, result.p, result.n / 2);
+    return result;
+}
+constexpr int E = 256, D = 512, K = 8, F = 2048, Heads = 16;
+// One group per nonempty expert. The row ranges are exact, with no padding.
+// This keeps the original BF16 operands and FP32 accumulation.
+bool grouped(const B *x, const B *w, B *y, int in, int out, const vector<int> &cnt, const vector<int> &offsets) {
+#if CUBLAS_VERSION >= 120500
+    cublasOperation_t ta[E], tb[E];
+    int m[E], n[E], k[E], size[E];
+    float a[E], b[E];
+    vector<const B *> ptr(3 * E);
+    int groups = 0;
+    for (int i = 0; i < E; i++)
+        if (cnt[i]) {
+            int j = groups++;
+            ta[j] = CUBLAS_OP_T;
+            tb[j] = CUBLAS_OP_N;
+            m[j] = out;
+            n[j] = cnt[i];
+            k[j] = in;
+            size[j] = 1;
+            a[j] = 1;
+            b[j] = 0;
+            ptr[j] = w + size_t(i) * out * in;
+            ptr[E + j] = x + size_t(offsets[i]) * in;
+            ptr[2 * E + j] = y + size_t(offsets[i]) * out;
+        }
+    if (groups < 2)
+        return false;
+    Buf<void *> d(3 * E, ptr.data());
+    auto rc = cublasGemmGroupedBatchedEx(handle(), ta, tb, m, n, k, a, d.p, CUDA_R_16BF, k, d.p + E, CUDA_R_16BF,
+                                         k, b, d.p + 2 * E, CUDA_R_16BF, m, groups, size, CUBLAS_COMPUTE_32F);
+    if (rc == CUBLAS_STATUS_NOT_SUPPORTED)
+        return false;
+    blas(rc);
+    return true;
+#else
+    return false;
+#endif
+}
+__global__ void toRouter(const B *x, float *y, int head, size_t size) {
+    size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
+    if (i < size)
+        y[i] = float(x[(i / D * Heads + head) * D + i % D]);
+}
+__global__ void route(const float *score, const float *bias, float *prob, int *ids, int *counts) {
+    int i = threadIdx.x, r = blockIdx.x;
+    __shared__ float s[E];
+    __shared__ int idx[E];
+    float p = sigmoid(score[r * E + i]), b = p + bias[i];
+    float den = 0;
+    for (int k = 0; k < K; ++k) {
+        s[i] = b;
+        idx[i] = i;
+        __syncthreads();
+        for (int a = E / 2; a; a /= 2) {
+            if (i < a && (s[i + a] > s[i] || (s[i + a] == s[i] && idx[i + a] < idx[i]))) {
+                s[i] = s[i + a];
+                idx[i] = idx[i + a];
+            }
+            __syncthreads();
+        }
+        if (idx[0] == i) {
+            ids[r * K + k] = i;
+            prob[r * K + k] = p;
+            b = -INFINITY;
+            if (counts)
+                atomicAdd(counts + i, 1);
+        }
+        __syncthreads();
+    }
+    if (i == 0) {
+        for (int k = 0; k < K; k++)
+            den += prob[r * K + k];
+        for (int k = 0; k < K; k++)
+            prob[r * K + k] = prob[r * K + k] / fmaxf(den, 1e-12f) * 5.16f;
+    }
+}
+constexpr int chunk = 24576;
+struct Router {
+    Buf<float> weights, bias;
+    Router(const Checkpoint &ck, const string &p)
+        : weights(read<float>(ck, p + "router.weight", Heads * E * D)),
+          bias(read<float>(ck, p + "router.expert_bias", Heads * E)) {}
+    struct Result {
+        Buf<float> probs;
+        Buf<int> ids;
+    };
+    Result run(const B *x, int n, int h, int *counts = nullptr) const {
+        Buf<float> input(n * D), scores(n * E);
+        Result result{Buf<float>(n * K), Buf<int>(n * K)};
+        toRouter<<<grid(input.n), 256>>>(x, input.p, h, input.n);
+        mm(input.p, weights.p + h * E * D, scores.p, n, D, E);
+        route<<<n, E>>>(scores.p, bias.p + h * E, result.probs.p, result.ids.p, counts);
+        return result;
+    }
+};
+__global__ void reorder(const B *x, B *packed, int *ids, int *offsets, int h) {
+    int r = blockIdx.x;
+    __shared__ int pos;
+    if (!threadIdx.x) {
+        pos = atomicAdd(offsets + ids[r], 1);
+        ids[r] = pos;
+    }
+    __syncthreads();
+    reinterpret_cast<uint4 *>(packed + size_t(pos) * D)[threadIdx.x] =
+        reinterpret_cast<const uint4 *>(x + (size_t(r / K) * Heads + h) * D)[threadIdx.x];
+}
+__global__ void combine(const B *result, B *y, const float *prob, const int *ids, int h, int stride) {
+    int r = blockIdx.x, i = threadIdx.x;
+    float a = 0;
+    for (int k = 0; k < K; ++k)
+        a += prob[r * K + k] * float(result[size_t(ids[r * K + k]) * D + i]);
+    y[(size_t(r) * stride + h) * D + i] = B(a);
+}
+} // namespace
+__global__ void swiglu7(const B *x, B *y, int dim, size_t n) {
+    size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
+    if (i < n) {
+        size_t t = (i / dim) * 2 * dim + i % dim;
+        float g = fminf(float(x[t]), 7.f), v = fminf(7.f, fmaxf(-7.f, float(x[t + dim])));
+        y[i] = B(g * sigmoid(1.702f * g) * (v + 1));
+    }
+}
+Buf<B> projection(const Checkpoint &ck, const string &name, const B *x, int rows, int in, int out,
+                  const int *sizes) {
+    int m = sizes ? 3 : 1;
+    auto w = expandProjection(ck, name, m * out, in);
+    Buf<B> y(size_t(rows) * out);
+    size_t pos = 0;
+    for (int i = 0; i < m; ++i) {
+        int n = sizes ? sizes[i] : rows;
+        mm(x + pos * in, w.p + size_t(i) * out * in, y.p + pos * out, n, in, out);
+        pos += n;
+    }
+    return y;
+}
+void expertHeads(const Checkpoint &ck, const string &prefix, const ExpertSlice &bank, const B *x, B *out,
+                 int rows) {
+    Router router(ck, prefix);
+    // Only a single head's weights are widened during a GEMM. Bounded
+    // groups of rows limit scratch space independently of clip duration.
+    for (int iHead = 0; iHead < bank.count; ++iHead) {
+        int h = bank.first + iHead;
+        Buf<B> gw(size_t(E) * 2 * F * D), dw(size_t(E) * D * F);
+        unpack<<<grid(gw.n / 16), 256>>>({bank.gate, bank.gateScale, bank.gateGlobal, 2 * F, D}, iHead * E, gw.p,
+                                         gw.n / 2);
+        unpack<<<grid(dw.n / 16), 256>>>({bank.down, bank.downScale, bank.downGlobal, D, F}, iHead * E, dw.p,
+                                         dw.n / 2);
+        for (int start = 0; start < rows; start += chunk) {
+            int n = std::min(rows - start, chunk);
+            size_t base = size_t(start) * Heads * D;
+            Buf<int> counts(E);
+            counts.clear();
+            auto [probs, ids] = router.run(x + base, n, h, counts.p);
+            auto cnt = counts.host();
+            vector<int> prefixSum(E + 1);
+            for (int i = 0; i < E; ++i)
+                prefixSum[i + 1] = prefixSum[i] + cnt[i];
+            require(prefixSum[E] == n * K, "invalid route count");
+            Buf<int> offsets(prefixSum);
+            Buf<B> packed(n * K * D), first(size_t(n) * K * 2 * F), hidden(size_t(n) * K * F), result(n * K * D);
+            reorder<<<n * K, D / 8>>>(x + base, packed.p, ids.p, offsets.p, h);
+            if (!grouped(packed.p, gw.p, first.p, D, 2 * F, cnt, prefixSum))
+                for (int i = 0; i < E; ++i)
+                    if (cnt[i]) {
+                        size_t a = prefixSum[i];
+                        mm(packed.p + a * D, gw.p + size_t(i) * 2 * F * D, first.p + a * 2 * F, cnt[i], D, 2 * F);
+                    }
+            swiglu7<<<grid(hidden.n), 256>>>(first.p, hidden.p, F, hidden.n);
+            for (int i = 0; i < E; ++i)
+                if (cnt[i]) {
+                    size_t a = prefixSum[i];
+                    mm(hidden.p + a * F, dw.p + size_t(i) * F * D, result.p + a * D, cnt[i], F, D);
+                }
+            int stride = bank.first ? bank.count : Heads;
+            combine<<<n, D>>>(result.p, out + size_t(start) * stride * D, probs.p, ids.p, bank.first ? iHead : h,
+                              stride);
+        }
+    }
+}
+void validateNV(const Checkpoint &ck) {
+    for (int i = 0; i < 40; ++i) {
+        string p = "block.layers." + std::to_string(i) + ".";
+        ck.at(p + "attention.linear_qkv.weight").check("U8", size_t(i < 2 || i >= 38 ? 3 : 1) * 10240 * 3072);
+        if (i >= 2 && i < 38) {
+            for (auto name : {"W_gate_up", "W_down"}) {
+                string k = p + "mlp.moe_mlp." + name;
+                size_t n = size_t(4096) * D * F * (name == string("W_down") ? 1 : 2);
+                ck.at(k + ".weight").check("U8", n / 2);
+                ck.at(k + ".weight_scale").check("F8_E4M3", n / 16);
+                ck.at(k + ".weight_scale_2").check("F32", 4096);
+            }
+        }
+    }
+}
+#ifdef MAGI_SELF_TESTS
+void selftest() {
+    vector<U> w(256 * 128 / 2, 0x2a), s(256 * 128 / 16);
+    for (int i = 0; i < 256; i++)
+        for (int j = 0; j < 8; j++)
+            s[(((i / 128 * 2 + j / 4) * 32 + i % 32) * 4 + i / 32 % 4) * 4 + j % 4] = 56 + ((i * 3 + j) % 8);
+    Buf<U> a(w), b(s);
+    Buf<float> g(vector<float>{1, 2});
+    Buf<B> y(256 * 128);
+    unpack<<<grid(w.size() / 8), 256>>>({a.p, b.p, g.p, 128, 128}, 0, y.p, w.size());
+    auto v = download(y);
+    for (int i = 0; i < 256 * 128; ++i) {
+        float ref = (1 + ((i / 128 * 3 + i % 128 / 16) % 8) * .125f) * (i < 128 * 128 ? 1 : 2) * (i % 2 ? -1 : 1);
+        require(ref == v[i], "NVFP4 nibble/scale test");
+    }
+    Buf<float> z(256), bias(256), prob(8);
+    Buf<int> ids(8), count(256);
+    z.clear();
+    bias.clear();
+    count.clear();
+    route<<<1, 256>>>(z.p, bias.p, prob.p, ids.p, count.p);
+    auto ii = ids.host();
+    auto pp = prob.host();
+    for (int k = 0; k < 8; k++)
+        require(ii[k] == k && fabsf(pp[k] - .645f) < 1e-6f, "routing test");
+}
+#endif
+} // namespace magi
