@@ -4,6 +4,7 @@
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <type_traits>
 
@@ -142,7 +143,11 @@ struct ExpertSlice {
 };
 struct HostBatch;
 void routeHost(const Checkpoint &, const string &, const B *, HostBatch &);
-void expertHeads(const Checkpoint &, const string &, const ExpertSlice &, const B *, B *, int);
+// One byte per local expert. The mask is the union across all row chunks.
+using ExpertUse = std::array<U, 16 * 256>;
+using BeforeExperts = std::function<void(const ExpertUse &)>;
+void expertHeads(const Checkpoint &, const string &, const ExpertSlice &, const B *, B *, int,
+                 ExpertUse * = nullptr, const BeforeExperts & = {});
 class ExpertPipeline {
     struct Impl;
     std::unique_ptr<Impl> impl;

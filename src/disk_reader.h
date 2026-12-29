@@ -178,6 +178,36 @@ struct DiskReader {
     struct Bank {
         std::unique_ptr<U[]> bytes;
         bool ready = false;
+        ExpertUse predicted{}, heat{};
+        bool sparse = false;
+        SparsePolicy policy;
+        double seconds = 0, sequential = 0;
+
+        size_t missing(const ExpertUse &exact, ExpertUse &out, int count) const {
+            size_t misses = 0;
+            for (int i = 0; i < count; ++i) {
+                out[i] = exact[i] && !predicted[i];
+                misses += out[i];
+            }
+            return misses;
+        }
+        size_t observe(const ExpertUse &used, int count, bool canSkip) {
+            size_t active = 0, forecast = 0;
+            for (int i = 0; i < count; ++i) {
+                active += used[i];
+                predicted[i] = predict(heat[i], used[i]);
+                forecast += predicted[i];
+            }
+            sparse = canSkip && policy.choose(forecast, count, sparse ? seconds : 0, sequential);
+            return active;
+        }
+    };
+    // A repair reuses the original RAM prefix and fills only holes on disk.
+    // Never reallocate or free the prefix between a prefetch and its repair.
+    struct Batch {
+        Bank *bank;
+        const ExpertUse *mask;
+        bool repair;
     };
     std::map<fs::path, File> files;
     std::array<Bank, layers> banks;
@@ -185,6 +215,7 @@ struct DiskReader {
     static constexpr int maxLanes = 8;
     std::unique_ptr<TaskThread<Lane>[]> lanes;
     ReadDepth depth;
+    double sequential = 0;
     TaskThread<Lane> prefetch;
     size_t capacity = 0, diskBytes = 0, ramBytes = 0;
     bool stopGrowing = false;
@@ -209,15 +240,19 @@ struct DiskReader {
             stopGrowing = true;
         }
     }
-    Bank *begin(int layer, bool resident) {
+    Batch begin(int layer, bool resident, const ExpertUse *missing = nullptr) {
         reads.clear();
         hits.clear();
         auto &b = banks[layer];
-        if (!resident && capacity)
+        if (!missing && !resident && capacity)
             reservePrefix(b, hostBudget());
-        return &b;
+        return {&b, missing ? missing : (b.sparse ? &b.predicted : nullptr), missing != nullptr};
     }
-    void copy(Bank &bank, const Tensor &t, size_t skip, size_t bytes, U *dst, size_t offset) {
+    void copy(const Batch &batch, const Tensor &t, size_t skip, size_t bytes, U *dst, size_t offset,
+              size_t stride) {
+        if (batch.repair && !stride)
+            return;
+        auto &bank = *batch.bank;
         size_t pos = t.data - static_cast<const char *>(t.file.get()) + skip;
         size_t keep = bank.bytes && offset < capacity ? std::min(capacity - offset, bytes) : 0;
         auto &file = files.try_emplace(t.path, t.path).first->second;
@@ -232,16 +267,21 @@ struct DiskReader {
                 i += n;
             }
         };
-        enqueue(0, keep);
-        enqueue(keep, bytes);
+        if (!batch.repair)
+            enqueue(0, keep);
+        if (batch.mask && stride)
+            runs(batch.mask->data(), stride, keep, bytes, enqueue);
+        else
+            enqueue(keep, bytes);
     }
-    void flush(Bank &b, cudaStream_t stream) {
+    void flush(const Batch &batch, cudaStream_t stream) {
         auto start = Clock::now();
         std::array<std::future<void>, maxLanes> tasks;
+        auto &b = *batch.bank;
         size_t n = 0;
         try {
             size_t jobs = reads.jobs.size() + hits.jobs.size();
-            size_t width = std::min<size_t>(depth.width(limit), jobs);
+            size_t width = std::min<size_t>(b.sparse ? limit : depth.width(limit), jobs);
             // Engage both tiers at once. Any lane that runs dry helps the other queue.
             size_t host = hits.jobs.empty() ? 0 : std::max<size_t>(1, width * hits.jobs.size() / jobs / 2);
             for (size_t i = 0; i < width; ++i)
@@ -260,7 +300,18 @@ struct DiskReader {
             throw;
         }
         b.ready = bool(b.bytes);
-        depth.observe(std::chrono::duration<double>(Clock::now() - start).count());
+        double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+        if (batch.repair) {
+            b.seconds += elapsed;
+        } else {
+            b.seconds = elapsed;
+            if (!b.sparse) {
+                depth.observe(elapsed);
+                if (!hits.jobs.empty() || !capacity)
+                    sequential = sequential ? 0.8 * sequential + 0.2 * elapsed : elapsed;
+            }
+            b.sequential = sequential;
+        }
     }
 };
 } // namespace magi::stream

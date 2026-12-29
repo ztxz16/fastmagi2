@@ -45,4 +45,42 @@ struct ReadDepth {
             ++samples;
     }
 };
+
+// Frequent experts survive an isolated miss. Decay promptly when the
+// denoising trajectory changes. Use observations only to choose prefetches.
+inline bool predict(unsigned char &heat, bool used) {
+    heat = used ? std::min(7, heat + 2) : std::max(0, heat - 3);
+    return used || heat >= 4;
+}
+
+struct SparsePolicy {
+    int cooldown = 0;
+    bool choose(size_t predicted, size_t total, double lastSparse, double sequential) {
+        // Include the synchronous repairs. A fragmented read that costs
+        // more than a whole bank should temporarily return to sequential I/O.
+        if (sequential > 0 && lastSparse > 1.02 * sequential)
+            cooldown = 2;
+        if (cooldown) {
+            --cooldown;
+            return false;
+        }
+        return predicted * 10 < total * 9;
+    }
+};
+
+// Emit contiguous runs of required experts outside the RAM prefix. Both
+// projections have the same expert order and differ only in byte stride.
+template <class Emit> void runs(const unsigned char *mask, size_t stride, size_t start, size_t end, Emit emit) {
+    while (start < end) {
+        if (!mask[start / stride]) {
+            start = (start / stride + 1) * stride;
+            continue;
+        }
+        size_t first = start;
+        do {
+            start = (start / stride + 1) * stride;
+        } while (start < end && mask[start / stride]);
+        emit(first, std::min(start, end));
+    }
+}
 } // namespace magi::stream

@@ -24,13 +24,17 @@ __device__ inline float scale8(U x) {
 // blocks are tiled separately for each matrix, including each expert.
 // A thread expands one complete group of sixteen values. This reuses
 // the block scale and issues two aligned 128-bit stores per group.
-__global__ void unpack(Packed p, int start, B *y, size_t pairs) {
+template <bool masked = false>
+__global__ void unpack(Packed p, int start, B *y, size_t pairs, const U *active = nullptr) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= pairs / 8)
         return;
     const unsigned groups = p.in / 16;
     unsigned j = i + unsigned(start) * p.rows * groups;
     unsigned row = j / groups, col = j % groups;
+    if constexpr (masked)
+        if (!active[row / p.rows])
+            return;
     unsigned tile = row / 128 * (groups / 4) + col / 4;
     unsigned offset = tile * 512 + (row % 32) * 16 + (row / 32 % 4) * 4 + col % 4;
     float s = scale8(p.s[offset]) * p.g[row / p.rows];
@@ -200,24 +204,55 @@ Buf<B> projection(const Checkpoint &ck, const string &name, const B *x, int rows
     return y;
 }
 void expertHeads(const Checkpoint &ck, const string &prefix, const ExpertSlice &bank, const B *x, B *out,
-                 int rows) {
+                 int rows, ExpertUse *used, const BeforeExperts &before) {
     Router router(ck, prefix);
+    struct Routes {
+        Router::Result result;
+        vector<int> counts;
+    };
+    auto plan = [&](int i, int start) {
+        Buf<int> counts(E);
+        counts.clear();
+        auto result =
+            router.run(x + size_t(start) * Heads * D, std::min(rows - start, chunk), bank.first + i, counts.p);
+        auto cnt = counts.host();
+        if (used)
+            for (int e = 0; e < E; ++e)
+                (*used)[i * E + e] |= cnt[e] != 0;
+        return Routes{std::move(result), std::move(cnt)};
+    };
+    // Only speculative disk prefetch needs all exact routes before GEMM.
+    // Reuse those routes, including their original per-chunk row order.
+    vector<Routes> planned;
+    Buf<U> active;
+    if (before) {
+        require(used, "missing expert activity mask");
+        for (int i = 0; i < bank.count; ++i)
+            for (int start = 0; start < rows; start += chunk)
+                planned.push_back(plan(i, start));
+        before(*used);
+        active = Buf<U>(bank.count * E, used->data());
+    }
+    size_t next = 0;
     // Only a single head's weights are widened during a GEMM. Bounded
     // groups of rows limit scratch space independently of clip duration.
     for (int iHead = 0; iHead < bank.count; ++iHead) {
         int h = bank.first + iHead;
         Buf<B> gw(size_t(E) * 2 * F * D), dw(size_t(E) * D * F);
-        unpack<<<grid(gw.n / 16), 256>>>({bank.gate, bank.gateScale, bank.gateGlobal, 2 * F, D}, iHead * E, gw.p,
-                                         gw.n / 2);
-        unpack<<<grid(dw.n / 16), 256>>>({bank.down, bank.downScale, bank.downGlobal, D, F}, iHead * E, dw.p,
-                                         dw.n / 2);
+        auto expand = [&](const Packed &p, Buf<B> &w) {
+            if (active.p)
+                unpack<true><<<grid(w.n / 16), 256>>>(p, iHead * E, w.p, w.n / 2, active.p);
+            else
+                unpack<><<<grid(w.n / 16), 256>>>(p, iHead * E, w.p, w.n / 2);
+        };
+        expand({bank.gate, bank.gateScale, bank.gateGlobal, 2 * F, D}, gw);
+        expand({bank.down, bank.downScale, bank.downGlobal, D, F}, dw);
         for (int start = 0; start < rows; start += chunk) {
             int n = std::min(rows - start, chunk);
             size_t base = size_t(start) * Heads * D;
-            Buf<int> counts(E);
-            counts.clear();
-            auto [probs, ids] = router.run(x + base, n, h, counts.p);
-            auto cnt = counts.host();
+            auto routes = before ? std::move(planned[next++]) : plan(iHead, start);
+            auto &[probs, ids] = routes.result;
+            auto &cnt = routes.counts;
             vector<int> prefixSum(E + 1);
             for (int i = 0; i < E; ++i)
                 prefixSum[i + 1] = prefixSum[i] + cnt[i];

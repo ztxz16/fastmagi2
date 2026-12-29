@@ -9,6 +9,7 @@
 #include <chrono>
 #include <fstream>
 #include <future>
+#include <utility>
 #include <unistd.h>
 #include <sys/mman.h>
 
@@ -93,17 +94,17 @@ size_t workspaceBytes(int rows) {
     return 5 * GiB + size_t(rows) * 160000 + size_t(std::min(rows, 24576)) * 112000;
 }
 void uploadHeads(const Checkpoint &ck, int layer, int first, int n, Slot &s, cudaStream_t stream,
-                 DiskReader *disk, bool resident = false) {
+                 DiskReader *disk, bool resident = false, const ExpertUse *repair = nullptr) {
     U *dst = s.bytes.p;
-    auto bank = disk ? disk->begin(layer, resident) : nullptr;
+    auto batch = disk ? disk->begin(layer, resident, repair) : DiskReader::Batch{};
     const auto p = prefix(layer);
-    auto copy = [&](const string &name, size_t len) {
+    auto copy = [&](const string &name, size_t len, size_t expertStride = 0) {
         auto &t = ck.at(p + name);
         require(t.bytes == len * heads, "bad expert slice " + name);
         auto start = dst;
         dst += len * n;
         if (disk)
-            disk->copy(*bank, t, first * len, n * len, start, start - s.bytes.p);
+            disk->copy(batch, t, first * len, n * len, start, start - s.bytes.p, expertStride);
         else
             GPU(cudaMemcpyAsync(start, t.data + first * len, n * len, cudaMemcpyHostToDevice, stream));
         return start;
@@ -115,13 +116,13 @@ void uploadHeads(const Checkpoint &ck, int layer, int first, int n, Slot &s, cud
     // scales (always required), then to the finer-grained W2 reads.
     a.gateScale = copy("W_gate_up.weight_scale", gateBytes / 8);
     a.downScale = copy("W_down.weight_scale", downBytes / 8);
-    a.down = copy("W_down.weight", downBytes);
-    a.gate = copy("W_gate_up.weight", gateBytes);
+    a.down = copy("W_down.weight", downBytes, downBytes / 256);
+    a.gate = copy("W_gate_up.weight", gateBytes, gateBytes / 256);
     a.gateGlobal = reinterpret_cast<float *>(copy("W_gate_up.weight_scale_2", globalBytes));
     a.downGlobal = reinterpret_cast<float *>(copy("W_down.weight_scale_2", globalBytes));
     require(dst == s.bytes.p + s.bytes.n, "weight bank size");
     if (disk)
-        disk->flush(*bank, stream);
+        disk->flush(batch, stream);
 }
 struct Shard {
     std::unique_ptr<DeviceSession> secondary;
@@ -134,6 +135,7 @@ struct Shard {
     std::unique_ptr<DiskReader> disk;
     std::future<void> pending;
     int iteration = 0;
+    size_t active = 0, sparseLayers = 0, repairs = 0;
     Shard(const Checkpoint &ck, const Options &o, int rank, int rows)
         : secondary(rank ? std::make_unique<DeviceSession>(o.device + rank) : nullptr), ck(ck),
           first(rank * ((heads - o.cpuHeads) / o.expertGpus)), n((heads - o.cpuHeads) / o.expertGpus), rows(rows),
@@ -221,22 +223,57 @@ struct Shard {
         int next = (layer + 1) % layers;
         bool more = ++iteration < steps * layers;
         GPU(cudaStreamWaitEvent(nullptr, s.ready.ev));
-        if (disk && iteration % layers == 0) {
-            fprintf(stderr, "GPU %d step %d expert reads %.3f GiB, RAM hits %.3f GiB\n", device,
-                    iteration / layers, double(disk->diskBytes) / GiB, double(disk->ramBytes) / GiB);
-            disk->diskBytes = disk->ramBytes = 0;
-        }
-        if (more && &slot(next) != &s)
-            stage(next);
+        ExpertUse used{};
+        const bool endStep = iteration % layers == 0;
+        size_t reads = 0, hits = 0;
+        auto startNext = [&] {
+            // Snapshot the completed step before another thread starts reading the next.
+            if (disk && endStep) {
+                reads = std::exchange(disk->diskBytes, 0);
+                hits = std::exchange(disk->ramBytes, 0);
+            }
+            if (more && &slot(next) != &s)
+                stage(next);
+        };
+        BeforeExperts before;
+        if (disk && disk->banks[layer].sparse) {
+            ++sparseLayers;
+            before = [&](const ExpertUse &exact) {
+                ExpertUse missing{};
+                if (size_t count = disk->banks[layer].missing(exact, missing, n * 256)) {
+                    repairs += count;
+                    uploadHeads(ck, layer, first, n, s, upload.stream, disk.get(), false, &missing);
+                    GPU(cudaEventRecord(s.ready.ev, upload.stream));
+                    GPU(cudaStreamWaitEvent(nullptr, s.ready.ev));
+                }
+                startNext();
+            };
+        } else
+            startNext();
         if (first) {
             // Peer copies also work via the runtime's host staging on machines
             // without peer access. No kernels dereference another GPU's pointers.
             GPU(cudaMemcpyPeerAsync(input.p, device, x, owner, input.n * sizeof(B), peer.stream));
             GPU(cudaStreamSynchronize(peer.stream));
-            expertHeads(routers, prefix(layer), s.slice, input.p, partial.p, rows);
+            expertHeads(routers, prefix(layer), s.slice, input.p, partial.p, rows, disk ? &used : nullptr,
+                        before);
             GPU(cudaMemcpyPeerAsync(y, owner, partial.p, device, partial.n * sizeof(B), nullptr));
         } else
-            expertHeads(ck, prefix(layer), s.slice, x, y, rows);
+            expertHeads(ck, prefix(layer), s.slice, x, y, rows, disk ? &used : nullptr, before);
+        if (disk) {
+            auto &b = disk->banks[layer];
+            bool canSkip = !stream::resident(layer, cached, layers) &&
+                           (!b.ready || disk->capacity < n * (perHead - 2 * globalBytes));
+            active += b.observe(used, n * 256, canSkip);
+            if (endStep) {
+                fprintf(stderr,
+                        "GPU %d step %d expert reads %.3f GiB, RAM hits %.3f GiB, "
+                        "routed %.2f%%, %zu sparse layers, %zu new experts\n",
+                        device, iteration / layers, double(reads) / GiB, double(hits) / GiB,
+                        100. * active / (layers * n * 256), sparseLayers, repairs);
+                active = sparseLayers = repairs = 0;
+            }
+        }
         GPU(cudaEventRecord(s.consumed.ev, nullptr));
         if (more && &slot(next) == &s)
             stage(next);
