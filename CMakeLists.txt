@@ -5,6 +5,7 @@ endif()
 project(fastmagi2 VERSION 0.1.0 LANGUAGES CXX CUDA)
 find_package(CUDAToolkit 12 REQUIRED)
 find_package(Threads REQUIRED)
+find_package(OpenMP QUIET COMPONENTS CXX)
 find_library(CRYPTO_LIBRARY crypto REQUIRED)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 17)
@@ -13,11 +14,18 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 add_library(magi2 STATIC
     third_party/json11/json11.cpp src/tokenizer.cpp src/attention.cu
-    src/checkpoint.cpp src/experts.cu src/stream.cpp src/text.cu src/transformer.cu
+    src/checkpoint.cpp src/experts.cu src/stream.cpp src/host.cpp src/text.cu src/transformer.cu
     src/video.cu src/image.cu src/audio.cu src/media.cpp src/pipeline.cpp)
 target_include_directories(magi2 PUBLIC include third_party/json11 PRIVATE third_party/flashinfer)
 target_link_libraries(magi2 PUBLIC CUDA::cudart CUDA::cublas PRIVATE ${CRYPTO_LIBRARY} Threads::Threads)
 target_compile_options(magi2 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+if(OpenMP_CXX_FOUND AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64"
+   AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12)
+  target_link_libraries(magi2 PRIVATE OpenMP::OpenMP_CXX)
+  target_compile_definitions(magi2 PRIVATE MAGI_CPU_BF16)
+  set_source_files_properties(src/host.cpp PROPERTIES COMPILE_OPTIONS
+    "-mavx512f;-mavx512bf16;-mavx512vl;-mavx512bw;-mfma;-mprefer-vector-width=512;-fno-math-errno")
+endif()
 add_executable(fastmagi2-generate src/main.cpp)
 target_link_libraries(fastmagi2-generate PRIVATE magi2)
 install(TARGETS fastmagi2-generate RUNTIME DESTINATION bin)

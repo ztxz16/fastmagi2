@@ -1,4 +1,5 @@
 #include "device.cuh"
+#include "host.h"
 #include <cuda_fp8.h>
 #if CUDART_VERSION >= 12080
 #include <cuda_fp4.h>
@@ -239,6 +240,22 @@ void expertHeads(const Checkpoint &ck, const string &prefix, const ExpertSlice &
             int stride = bank.first ? bank.count : Heads;
             combine<<<n, D>>>(result.p, out + size_t(start) * stride * D, probs.p, ids.p, bank.first ? iHead : h,
                               stride);
+        }
+    }
+}
+void routeHost(const Checkpoint &ck, const string &prefix, const B *x, HostBatch &batch) {
+    int first = Heads - batch.heads;
+    size_t pitch = batch.heads * D * sizeof(B);
+    GPU(cudaMemcpy2D(batch.input.data(), pitch, x + first * D, Heads * D * sizeof(B), pitch, batch.rows,
+                     cudaMemcpyDeviceToHost));
+    Router router(ck, prefix);
+    for (int h = first; h < Heads; h++) {
+        for (int start = 0; start < batch.rows; start += chunk) {
+            int n = std::min(batch.rows - start, chunk);
+            size_t pos = (size_t(h - first) * batch.rows + start) * K;
+            auto [probs, ids] = router.run(x + size_t(start) * Heads * D, n, h);
+            GPU(cudaMemcpy(batch.probs.data() + pos, probs.p, probs.n * sizeof(float), cudaMemcpyDeviceToHost));
+            GPU(cudaMemcpy(batch.ids.data() + pos, ids.p, ids.n * sizeof(int), cudaMemcpyDeviceToHost));
         }
     }
 }

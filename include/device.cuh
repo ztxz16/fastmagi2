@@ -140,6 +140,8 @@ struct ExpertSlice {
     const float *gateGlobal, *downGlobal;
     int first, count;
 };
+struct HostBatch;
+void routeHost(const Checkpoint &, const string &, const B *, HostBatch &);
 void expertHeads(const Checkpoint &, const string &, const ExpertSlice &, const B *, B *, int);
 class ExpertPipeline {
     struct Impl;
