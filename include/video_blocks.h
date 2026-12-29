@@ -6,9 +6,12 @@ namespace magi {
 // The input is laid out in time, row, column order, followed by audio and text.
 // Only complete video pages can be removed. Keep the remainder in both directions.
 struct VideoBlocks {
-    static constexpr int size = 128, limit = 2048;
+    static constexpr int size = 128, localSort = 2048;
     int count = 0, keep = 0, width = 0, frame = 0, clean = 0;
     bool active() const { return keep < count; }
+    // Bound temporary storage across eight Q heads. A long query tile
+    // still scores every K page, so its ranking is independent of tiling.
+    int tile() const { return count <= localSort ? count : (1 << 20) / count; }
 };
 
 struct VideoSample {
@@ -20,7 +23,7 @@ inline VideoBlocks videoBlocks(const Layout &l, const Options &o) {
     o.validateVideoKeep();
     constexpr int page = VideoBlocks::size;
     int count = l.video() / page;
-    if (o.videoKeep == 100 || count > VideoBlocks::limit)
+    if (o.videoKeep == 100)
         return {};
     int frame = l.width * l.height;
     int clean = o.image.empty() ? 0 : (frame + page - 1) / page;

@@ -16,15 +16,14 @@ void testAdaptiveBudget() {
         if (i / page == 254)
             input[i * stride + 1024] = B(128.f);
     }
-    Buf<B> qkv(input), means(9 * count * 128);
-    Buf<float> scores(8 * count * count);
-    Buf<VideoSample> samples(8 * count);
+    Buf<B> qkv(input);
     for (VideoBlocks b : {VideoBlocks{count, 11, 120, 3600, 0}, VideoBlocks{count, 32, 120, 3600, 2}}) {
         int pages = b.keep + 2;
-        Buf<int> ids(8 * count * pages);
-        selectVideoBlocks(qkv.p, qkv.p + 1024, stride, b, scores.p, means.p, ids.p, pages, samples.p);
-        auto indices = ids.host();
-        auto meta = samples.host();
+        VideoSelector selector(b, pages);
+        selector.pool(qkv.p, qkv.p + 1024, stride);
+        require(selector.select(0) == count, "short selection must fit in one tile");
+        auto indices = selector.indices.host();
+        auto meta = selector.samples.host();
         for (int row = 0; row < count * 8; ++row) {
             auto start = indices.data() + row * pages;
             bool seen[count] = {};
@@ -63,8 +62,10 @@ void testVideoBlocks() {
     require(plan.count == 1771 && plan.keep == 355 && plan.frame == 3600, "720p page budget");
     o.image = "frame.png";
     require(videoBlocks(l, o).clean == 29, "protect the partial final image page");
-    o.seconds = 12;
-    require(!videoBlocks(Layout(o, 264), o).active(), "oversized page table must use full attention");
+    o.seconds = 30;
+    auto longPlan = videoBlocks(Layout(o, 264), o);
+    require(longPlan.active() && longPlan.count == 5287 && longPlan.keep == 1058 && longPlan.clean == 29,
+            "30s at 720p must stay sparse");
     o.seconds = .04;
     require(!videoBlocks(Layout(o, 264), o).active(), "protected first frame must use full attention");
 

@@ -137,7 +137,24 @@ template <class T> void add(Buf<T> &x, const Buf<T> &y) {
 __global__ void swiglu7(const B *, B *, int, size_t);
 #endif
 void attention(B *, B *, B *, B *, float *, int, int, int, int, VideoBlocks = {});
-void selectVideoBlocks(B *, B *, int, VideoBlocks, float *, B *, int *, int, VideoSample *);
+// One workspace per attention call, reused across KV heads and query tiles.
+struct VideoSelector {
+    VideoSelector(VideoBlocks, int pages);
+    void pool(const B *q, const B *k, int stride);
+    int select(int first);
+
+    const VideoBlocks plan;
+    const int pages;
+    Buf<B> means;
+    Buf<int> indices;
+    Buf<VideoSample> samples;
+
+  private:
+    Buf<float> scores, sorted;
+    Buf<int> offsets, ids, ranked;
+    Buf<U> scratch;
+    void sortRows(int segments, void *storage, size_t &bytes);
+};
 struct ExpertSlice {
     const U *gate, *gateScale, *down, *downScale;
     const float *gateGlobal, *downGlobal;

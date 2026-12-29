@@ -1,6 +1,7 @@
 #include "device.cuh"
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_scan.cuh>
+#include <cub/device/device_segmented_radix_sort.cuh>
 
 namespace magi {
 namespace {
@@ -24,6 +25,23 @@ __device__ bool mandatory(int q, int k, VideoBlocks plan) {
     int delta = (k - q) * page;
     int reach = page + plan.width;
     return k < plan.clean || abs(delta) <= reach || abs(abs(delta) - plan.frame) <= reach;
+}
+
+// The highest ranked prefix is exact. Sample the remaining ranks at the
+// midpoint of disjoint intervals, then append every non-video/tail page.
+__device__ void writeSelection(VideoBlocks plan, int top, const int *ranked, int *indices, int pages,
+                               VideoSample *meta) {
+    int row = blockIdx.x, samples = plan.keep - top;
+    int *dst = indices + row * pages;
+    if (!threadIdx.x)
+        meta[row] = {unsigned(top * page),
+                     samples ? logf(float(plan.count - top) / samples) * sqrtf(128.f) : 0.f};
+    for (int i = threadIdx.x; i < top; i += blockDim.x)
+        dst[i] = ranked[i];
+    for (int i = threadIdx.x; i < samples; i += blockDim.x)
+        dst[top + i] = ranked[top + (2 * i + 1) * (plan.count - top) / (2 * samples)];
+    for (int i = threadIdx.x; i < pages - plan.keep; i += blockDim.x)
+        dst[plan.keep + i] = plan.count + i;
 }
 
 template <int threads, int items>
@@ -79,34 +97,116 @@ __global__ void selectPages(const float *scores, VideoBlocks plan, int *indices,
             atomicMax(&split, r + 1);
     }
     __syncthreads();
-    // Take the strongest pages, then the midpoint of each equal rank interval
-    // in the remainder. Intervals are disjoint and never include forced pages.
-    int *dst = indices + row * pages;
-    int top = split, samples = plan.keep - top;
-    if (!threadIdx.x)
-        meta[row] = {unsigned(top * page),
-                     samples ? logf(float(plan.count - top) / samples) * sqrtf(128.f) : 0.f};
-    for (int i = threadIdx.x; i < top; i += threads)
-        dst[i] = ranked[i];
-    for (int i = threadIdx.x; i < samples; i += threads)
-        dst[top + i] = ranked[top + (2 * i + 1) * (plan.count - top) / (2 * samples)];
-    for (int i = threadIdx.x; i < pages - plan.keep; i += threads)
-        dst[plan.keep + i] = plan.count + i;
+    writeSelection(plan, split, ranked, indices, pages, meta);
 }
+
+// The sort uses separate input and output buffers. Its page IDs and segment
+// boundaries are identical for all KV heads, including the shorter last tile.
+__global__ void initSortRows(int count, int *ids, int *offsets) {
+    int row = blockIdx.x, offset = row * count;
+    if (!threadIdx.x) {
+        offsets[row] = offset;
+        if (row == gridDim.x - 1)
+            offsets[row + 1] = offset + count;
+    }
+    for (int k = threadIdx.x; k < count; k += blockDim.x)
+        ids[offset + k] = k;
+}
+
+__global__ void protectPages(VideoBlocks plan, int first, int rows, float *scores) {
+    int q = first + blockIdx.x % rows;
+    for (int k = threadIdx.x; k < plan.count; k += blockDim.x)
+        if (mandatory(q, k, plan))
+            scores[blockIdx.x * plan.count + k] = INFINITY;
+}
+
+// Long rows do not fit a CTA radix sort. After a stable segmented sort,
+// scan from the low end in stripes with a running sum across stripes.
+__global__ void selectLongRows(VideoBlocks plan, const float *sorted, const int *ranked, int *indices, int pages,
+                               VideoSample *meta) {
+    using Scan = cub::BlockScan<float, 256>;
+    __shared__ typename Scan::TempStorage tmp;
+    __shared__ int split;
+    sorted += blockIdx.x * plan.count;
+    if (!threadIdx.x) {
+        int forced = 0;
+        while (forced < plan.keep && sorted[forced] == INFINITY)
+            ++forced;
+        split = forced;
+    }
+    __syncthreads();
+    int forced = split;
+    __syncthreads();
+    if (forced < plan.keep) {
+        float peak = sorted[forced], carry = 0;
+        for (int last = plan.count - 1; last >= forced; last -= 256) {
+            int r = last - int(threadIdx.x);
+            float w = r < forced ? 0.f : expf((sorted[r] - peak) * (2.f / sqrtf(128.f)));
+            float sum, total;
+            Scan(tmp).InclusiveSum(w, sum, total);
+            if (r >= forced && r + 1 < plan.keep && w * (plan.keep - r) > carry + sum)
+                atomicMax(&split, r + 1);
+            carry += total;
+            __syncthreads();
+        }
+    }
+    writeSelection(plan, split, ranked + blockIdx.x * plan.count, indices, pages, meta);
+}
+
 } // namespace
 
-void selectVideoBlocks(B *q, B *k, int stride, VideoBlocks plan, float *scores, B *means, int *indices, int pages,
-                       VideoSample *samples) {
-    int n = plan.count;
-    poolHeads<<<dim3(n, 9), 128>>>(q, k, stride, means);
-    const float alpha = 1, beta = 0;
-    blas(cublasGemmEx(handle(), CUBLAS_OP_T, CUBLAS_OP_N, n, n * 8, 128, &alpha, means + n * 8 * 128, CUDA_R_16BF,
-                      128, means, CUDA_R_16BF, 128, &beta, scores, CUDA_R_32F, n, CUBLAS_COMPUTE_32F,
-                      CUBLAS_GEMM_DEFAULT));
-    if (n <= 256)
-        selectPages<64, 4><<<n * 8, 64>>>(scores, plan, indices, pages, samples);
-    else
-        selectPages<256, 8><<<n * 8, 256>>>(scores, plan, indices, pages, samples);
+VideoSelector::VideoSelector(VideoBlocks plan, int pages)
+    : plan(plan), pages(pages), means(9 * plan.count * 128), indices(8 * plan.tile() * pages),
+      samples(8 * plan.tile()), scores(8 * plan.tile() * plan.count) {
+    if (plan.count > VideoBlocks::localSort) {
+        int segments = 8 * plan.tile();
+        offsets = Buf<int>(segments + 1);
+        ids = Buf<int>(scores.n);
+        ranked = Buf<int>(scores.n);
+        sorted = Buf<float>(scores.n);
+        size_t bytes = 0;
+        sortRows(segments, nullptr, bytes);
+        scratch = Buf<U>(bytes);
+        initSortRows<<<segments, 256>>>(plan.count, ids.p, offsets.p);
+        GPU(cudaGetLastError());
+    }
+}
+
+void VideoSelector::sortRows(int segments, void *storage, size_t &bytes) {
+    GPU(cub::DeviceSegmentedRadixSort::SortPairsDescending(storage, bytes, scores.p, sorted.p, ids.p, ranked.p,
+                                                           segments * plan.count, segments, offsets.p,
+                                                           offsets.p + 1));
+}
+
+void VideoSelector::pool(const B *q, const B *k, int stride) {
+    poolHeads<<<dim3(plan.count, 9), 128>>>(q, k, stride, means.p);
     GPU(cudaGetLastError());
+}
+
+int VideoSelector::select(int first) {
+    int n = plan.count, rows = std::min(plan.tile(), n - first), segments = rows * 8;
+    const float alpha = 1, beta = 0;
+    const B *keys = means.p + n * 8 * 128;
+    // Small plans fit in one tile. Preserve their GEMM and block sort order.
+    if (n <= VideoBlocks::localSort) {
+        blas(cublasGemmEx(handle(), CUBLAS_OP_T, CUBLAS_OP_N, n, n * 8, 128, &alpha, keys, CUDA_R_16BF, 128,
+                          means.p, CUDA_R_16BF, 128, &beta, scores.p, CUDA_R_32F, n, CUBLAS_COMPUTE_32F,
+                          CUBLAS_GEMM_DEFAULT));
+        if (n <= 256)
+            selectPages<64, 4><<<segments, 64>>>(scores.p, plan, indices.p, pages, samples.p);
+        else
+            selectPages<256, 8><<<segments, 256>>>(scores.p, plan, indices.p, pages, samples.p);
+    } else {
+        blas(cublasGemmStridedBatchedEx(handle(), CUBLAS_OP_T, CUBLAS_OP_N, n, rows, 128, &alpha, keys,
+                                        CUDA_R_16BF, 128, 0, means.p + first * 128, CUDA_R_16BF, 128, n * 128,
+                                        &beta, scores.p, CUDA_R_32F, n, n * rows, 8, CUBLAS_COMPUTE_32F,
+                                        CUBLAS_GEMM_DEFAULT));
+        protectPages<<<segments, 256>>>(plan, first, rows, scores.p);
+        size_t bytes = scratch.n;
+        sortRows(segments, scratch.p, bytes);
+        selectLongRows<<<segments, 256>>>(plan, sorted.p, ranked.p, indices.p, pages, samples.p);
+    }
+    GPU(cudaGetLastError());
+    return rows;
 }
 } // namespace magi

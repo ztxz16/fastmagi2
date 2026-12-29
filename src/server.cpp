@@ -122,7 +122,9 @@ Options parse(const httplib::Request &r, const Options &defaults, Job &job) {
     o.steps = int(integer("num_inference_steps", o.steps, 1, 100));
     o.seed = uint64_t(integer("seed", double(o.seed), 0, 9007199254740991.));
     Layout l(o, 1);
-    require(l.video() <= 240000, "clip exceeds the server token budget");
+    // Opt-in sparse servers also accept 720p at 25 fps for 30 seconds.
+    const int budget = o.videoKeep < 100 ? 80 * 45 * 188 : 240000;
+    require(l.video() <= budget, "clip exceeds the server token budget");
     return o;
 }
 struct Queue {

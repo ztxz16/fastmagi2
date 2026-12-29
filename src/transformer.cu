@@ -580,7 +580,7 @@ Latents denoise(const fs::path &root, const Layout &l, const vector<float> &text
             fprintf(stderr, "experimental sparse attention, %d/%d video blocks per query head\n", seq.blocks.keep,
                     seq.blocks.count);
         else
-            fprintf(stderr, "using full attention, video block count outside sparse range or all blocks kept\n");
+            fprintf(stderr, "using full attention, all video blocks kept\n");
     }
     Adapters adapter(ck);
     ExpertPipeline pipeline(ck, o, seq.n, seq.sizes[0]);
