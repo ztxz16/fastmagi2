@@ -2,6 +2,7 @@
 #include "arguments.h"
 #include "placement.h"
 #include "stream_plan.h"
+#include "tensor_plan.h"
 #include <iostream>
 using namespace magi;
 namespace {
@@ -31,6 +32,10 @@ int main() try {
             "common options");
     auto manual = parse({"test", "--cpu-heads", "4"});
     require(!manual.autoHeads && manual.cpuHeads == 4 && !manual.streamWeights, "manual split");
+    require(o.videoKeep == 100 && parse({"test", "--video-keep", "20"}).videoKeep == 20, "video KV budget");
+    reject({"test", "--video-keep", "0"});
+    reject({"test", "--video-keep", "101"});
+    reject({"test", "--video-keep", "0.5"});
     reject({"test", "--device", "0oops"});
     reject({"test", "--cpu-heads", "1.5"});
     reject({"test", "--expert-gpus"});
@@ -96,6 +101,35 @@ int main() try {
     require(HeadCost{12, 5.6, 16, .8}.choose(1, 3) > shortClip.choose(1, 3), "slow PCIe increases CPU share");
     for (int gpus : {2, 4, 8, 16})
         require((16 - shortClip.choose(gpus, 2)) % gpus == 0, "balanced multi-GPU partition");
+
+    for (int parts : {2, 4, 8}) {
+        vector<int> coverage(tp::qkv);
+        for (int rank = 0; rank < parts; ++rank) {
+            int next = 0;
+            tp::qkvPanels(rank, parts, [&](int src, int dst, int count) {
+                require(dst == next && src >= 0 && src + count <= tp::qkv && src % 128 == 0 && count % 128 == 0,
+                        "QKV partition must preserve complete heads");
+                for (int i = src; i < src + count; ++i)
+                    ++coverage[i];
+                next += count;
+            });
+            require(next * parts == tp::qkv, "QKV shard width");
+        }
+        require(std::all_of(coverage.begin(), coverage.end(), [](int n) { return n == 1; }), "QKV coverage");
+    }
+    for (int video : {16384, 16385, 18000, 226800}) {
+        int total = video + 695, end = 0;
+        for (int rank = 0; rank < tp::ranks; ++rank) {
+            require(tp::boundary(rank, video) == end && end % tp::alignment == 0, "TP mHC chunk boundary");
+            int rows = tp::rows(rank, video, total);
+            require(rows >= tp::alignment, "empty tensor rank");
+            end += rows;
+            if (rank < tp::ranks - 1)
+                require(end < video, "TP audio/text must stay on final rank");
+        }
+        require(end == total, "TP row coverage");
+        require(tp::workspace(0, video, total) > tp::workspace(1, video, total), "adapter memory reservation");
+    }
 
     return 0;
 } catch (const std::exception &e) {

@@ -5,6 +5,148 @@
 #include <algorithm>
 
 namespace {
+void testAdaptiveBudget() {
+    using namespace magi;
+    // Exercise the larger sort, an unaligned frame and a full 11-page halo.
+    constexpr int count = 257, page = VideoBlocks::size, stride = 9 * 128;
+    vector<B> input(size_t(count) * page * stride, B(0.f));
+    for (int i = 0; i < count * page; ++i) {
+        // Head 0 has a uniform distribution. Head 1 strongly favors page 254.
+        input[i * stride + 128] = B(1.f);
+        if (i / page == 254)
+            input[i * stride + 1024] = B(128.f);
+    }
+    Buf<B> qkv(input), means(9 * count * 128);
+    Buf<float> scores(8 * count * count);
+    Buf<VideoSample> samples(8 * count);
+    for (VideoBlocks b : {VideoBlocks{count, 11, 120, 3600, 0}, VideoBlocks{count, 32, 120, 3600, 2}}) {
+        int pages = b.keep + 2;
+        Buf<int> ids(8 * count * pages);
+        selectVideoBlocks(qkv.p, qkv.p + 1024, stride, b, scores.p, means.p, ids.p, pages, samples.p);
+        auto indices = ids.host();
+        auto meta = samples.host();
+        for (int row = 0; row < count * 8; ++row) {
+            auto start = indices.data() + row * pages;
+            bool seen[count] = {};
+            for (int i = 0; i < b.keep; ++i) {
+                int k = start[i];
+                require(k >= 0 && k < count && !seen[k], "invalid or duplicate video page");
+                seen[k] = true;
+            }
+            require(start[b.keep] == count && start[b.keep + 1] == count + 1, "dense suffix pages");
+            for (int k = 0; k < count; ++k) {
+                int distance = std::abs(k - row % count) * page;
+                if (k < b.clean || std::min(distance, std::abs(distance - b.frame)) <= page + b.width)
+                    require(seen[k], "missing mandatory video page");
+            }
+        }
+        if (b.keep == 11)
+            require(meta[80].begin == 11 * page && meta[80].bias == 0.f, "halo-only budget");
+        else
+            require(meta[80].begin == 13 * page && meta[count + 80].begin == 14 * page &&
+                        indices[(count + 80) * pages + 13] == 254,
+                    "adapt sampling to each head");
+    }
+}
+
+void testVideoBlocks() {
+    using namespace magi;
+    Options o;
+    o.width = 1280;
+    o.height = 720;
+    o.seconds = 10;
+    o.fps = 25;
+    Layout l(o, 264);
+    require(!videoBlocks(l, o).active(), "dense attention must remain the default");
+    o.videoKeep = 20;
+    auto plan = videoBlocks(l, o);
+    require(plan.count == 1771 && plan.keep == 355 && plan.frame == 3600, "720p page budget");
+    o.image = "frame.png";
+    require(videoBlocks(l, o).clean == 29, "protect the partial final image page");
+    o.seconds = 12;
+    require(!videoBlocks(Layout(o, 264), o).active(), "oversized page table must use full attention");
+    o.seconds = .04;
+    require(!videoBlocks(Layout(o, 264), o).active(), "protected first frame must use full attention");
+
+    // Two GQA groups, alternating Q signs, monotonic K scores, and a suffix
+    // longer than a page. Compute a separate host reference over selected rows.
+    constexpr int heads = 16, stride = 2560, page = VideoBlocks::size, count = 32, n = count * page + 141;
+    VideoBlocks b{count, 24, 40, 960, 8};
+    vector<B> host(n * stride, B(0.f));
+    for (int i = 0; i < n; ++i) {
+        B *row = host.data() + i * stride;
+        for (int h = 0; h < heads; ++h)
+            row[h * 128] = B(h % 2 ? -1.f : 1.f);
+        for (int g = 0; g < 2; ++g) {
+            row[2048 + g * 128] = B(float(i / page - 16) * (g ? -1.f : 1.f));
+            std::fill_n(row + 2304 + g * 128, 128, B(float(i / page + 1 + 32 * g)));
+        }
+    }
+    Buf<B> qkv(host), out(n * heads * 128);
+    Buf<float> lse(n * heads);
+    attention(qkv.p, qkv.p + 2048, qkv.p + 2304, out.p, lse.p, n, heads, 2, stride, b);
+    auto values = out.host();
+    auto logs = lse.host();
+    for (int i = 0; i < n; i += page) {
+        for (int h = 0; h < heads; ++h) {
+            int g = h / 8;
+            bool ascending = (h % 2) != g;
+            double weight[count]{};
+            int kept = 0;
+            for (int k = 0; k < count; ++k) {
+                weight[k] = i >= count * page || k < b.clean;
+                for (int shift : {-b.frame, 0, b.frame}) {
+                    int left = i + shift - b.width - 1, right = i + shift + page + b.width;
+                    if (k * page <= right && (k + 1) * page > left)
+                        weight[k] = 1;
+                }
+                kept += int(weight[k]);
+            }
+            vector<int> rest;
+            for (int j = 0; j < count; ++j) {
+                int k = ascending ? j : count - 1 - j;
+                if (weight[k])
+                    continue;
+                rest.push_back(k);
+            }
+            if (!rest.empty()) {
+                // Exhaustively minimize the residual second moment per sample.
+                int budget = b.keep - kept, exact = 0;
+                double best = INFINITY;
+                for (int t = 0; t < budget; ++t) {
+                    double cost = 0;
+                    for (int r = t; r < int(rest.size()); ++r)
+                        cost += std::exp((ascending ? -2 : 2) * (rest[r] - 16) / std::sqrt(128.));
+                    cost /= budget - t;
+                    if (cost < best) {
+                        best = cost;
+                        exact = t;
+                    }
+                }
+                for (int j = 0; j < exact; ++j)
+                    weight[rest[j]] = 1;
+                int samples = budget - exact;
+                for (int j = 0; j < samples; ++j) {
+                    int rank = exact + (2 * j + 1) * (int(rest.size()) - exact) / (2 * samples);
+                    weight[rest[rank]] = double(rest.size() - exact) / samples;
+                }
+            }
+            double sum = 0, val = 0;
+            for (int k = 0; k * page < n; ++k) {
+                double x = (ascending ? -1 : 1) * (k - 16) / std::sqrt(128.);
+                double mass = std::min(page, n - k * page) * std::exp(x) * (k < count ? weight[k] : 1.);
+                sum += mass;
+                val += mass * (k + 1 + 32 * g);
+            }
+            for (int r = i; r < std::min(n, i + page); ++r) {
+                int pos = r * heads + h;
+                require(std::abs(logs[pos] - std::log2(sum)) < 1e-4, "sparse attention LSE");
+                require(std::abs(float(values[pos * 128]) - val / sum) < .006 * val / sum, "sparse attention V");
+            }
+        }
+    }
+}
+
 void testStreaming() {
     using namespace magi;
     // Start mid-sector, cross several DMA buffers and end exactly at EOF.
@@ -81,6 +223,8 @@ int main(int argc, char **argv) try {
     DeviceSession session(0);
     selftest();
     testAttention();
+    testVideoBlocks();
+    testAdaptiveBudget();
     testStreaming();
     std::cout << "NVFP4, router, QK, GQA and streamed expert transfers passed" << std::endl;
     if (argc > 1) {

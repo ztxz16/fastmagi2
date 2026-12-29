@@ -28,14 +28,16 @@ void longAttention(Checkpoint &ck, const Options &o, int n) {
     Buf<B> x(size_t(n) * 10240), y(size_t(n) * 8192), ref(y.n);
     Buf<float> lse(n * 64), base(n * 64);
     fill<<<grid(x.n), 256>>>(x.p, x.n);
-    attention(x.p, x.p + 8192, x.p + 9216, ref.p, base.p, n, 64, 8, 10240);
-    p.attend(x.p, y.p, lse.p);
     Buf<int> count(2);
-    count.clear();
-    mismatch<<<grid(y.n), 256>>>(y.p, ref.p, lse.p, base.p, y.n, count.p);
-    auto diff = count.host();
-    require(diff[0] == 0 && diff[1] == 0, "GQA values or log-sum-exp differ");
-    std::cout << "long GQA and LSE match for " << n << " rows\n";
+    for (auto plan : {VideoBlocks{}, VideoBlocks{n / 128 - 1, 24, 40, 960, 0}}) {
+        attention(x.p, x.p + 8192, x.p + 9216, ref.p, base.p, n, 64, 8, 10240, plan);
+        p.attend(x.p, y.p, lse.p, plan);
+        count.clear();
+        mismatch<<<grid(y.n), 256>>>(y.p, ref.p, lse.p, base.p, y.n, count.p);
+        auto diff = count.host();
+        require(diff[0] == 0 && diff[1] == 0, "GQA values or log-sum-exp differ");
+        std::cout << (plan.active() ? "sparse" : "full") << " GQA and LSE match for " << n << " rows\n";
+    }
 }
 } // namespace
 int main(int argc, char **argv) try {
@@ -68,8 +70,21 @@ int main(int argc, char **argv) try {
     std::cout << "routed layer relative L2 error " << ratio << std::endl;
     require(norm > 0 && std::isfinite(ratio) && (test.cpuHeads ? ratio < 0.01 : err == 0),
             "expert placement mismatch");
-    if (test.expertGpus > 1)
+    if (test.expertGpus > 1) {
         longAttention(ck, test, 16385);
+        if (test.expertGpus == 4 && !test.cpuHeads && !test.streamWeights) {
+            if (testTensorParallel(ck, test))
+                std::cout << "TP4 dense and sparse blocks match single-GPU residual streams\n";
+            else
+                std::cout << "TP4 unavailable, tested expert parallel fallback\n";
+        }
+        if (!test.streamWeights) {
+            // The first attention runs before the MoE split has been calibrated.
+            test.cpuHeads = 0;
+            test.autoHeads = true;
+            longAttention(ck, test, 12289);
+        }
+    }
     return 0;
 } catch (const std::exception &e) {
     std::cerr << e.what() << std::endl;
