@@ -1,6 +1,8 @@
 // FlashInfer adapter, based on FastH3. Keep the denominator in FP32.
 // The sink has no V vector and its logit is in natural logarithm units.
 #include "device.cuh"
+#include "sage_attention.cuh"
+#include <optional>
 #include "attention/prefill.cuh"
 #include "attention/default_prefill_params.cuh"
 #include "attention/variants.cuh"
@@ -61,16 +63,28 @@ void sparseVideo(B *q, B *k, B *v, B *o, float *lse, int n, int heads, int strid
     int count = plan.count, tile = plan.tile(), span = tile + 1;
     int pages = plan.keep + (n + page - 1) / page - count;
     VideoSelector selector(plan, pages);
-    Buf<int> meta(5 * span);
-    pageTable<<<grid(span), 256>>>(meta.p, tile, pages, (n - 1) % page + 1);
+    std::optional<SageGroup> sage;
+    Buf<int> meta;
+    if (plan.sage) {
+        sage.emplace(n);
+    } else {
+        meta = Buf<int>(5 * span);
+        pageTable<<<grid(span), 256>>>(meta.p, tile, pages, (n - 1) % page + 1);
+    }
     for (int h = 0; h < heads; h += 8) {
         int kv = (h / 8) * 128;
+        if (sage)
+            sage->prepare(k + kv, v + kv, stride);
         selector.pool(q + h * 128, k + kv, stride);
         for (int first = 0; first < count; first += tile) {
             int rows = selector.select(first);
             size_t base = size_t(first) * page;
             B *query = q + base * stride, *output = o + base * heads * 128;
             float *logs = lse + base * heads;
+            if (sage) {
+                sage->run(query, stride, output, logs, heads, h, rows, selector);
+                continue;
+            }
             const int64_t strides[] = {page * stride, stride, 0};
             paged_kv_t<B, int> cache(heads, page, 128, rows, QKVLayout::kNHD, k + kv, v + kv, strides,
                                      selector.indices.p, meta.p + span, meta.p + 2 * span);
@@ -87,6 +101,13 @@ void sparseVideo(B *q, B *k, B *v, B *o, float *lse, int n, int heads, int strid
     }
 }
 } // namespace
+
+bool supportsSageAttention() {
+    // A newer GPU may be running PTX compiled for an older architecture.
+    cudaFuncAttributes attr{};
+    GPU(cudaFuncGetAttributes(&attr, sagePages));
+    return attr.ptxVersion >= 89 && attr.binaryVersion >= 89;
+}
 
 void attention(B *q, B *k, B *v, B *o, float *lse, int n, int heads, int kvHeads, int stride, VideoBlocks plan) {
     using namespace flashinfer;

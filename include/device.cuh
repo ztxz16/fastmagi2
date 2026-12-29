@@ -97,6 +97,18 @@ __device__ inline float blockSum(float v) {
     __syncthreads();
     return v;
 }
+__device__ inline float blockMax256(float v) {
+    __shared__ float partial[256];
+    int t = threadIdx.x;
+    partial[t] = v;
+    __syncthreads();
+    for (int step = 128; step; step /= 2) {
+        if (t < step)
+            partial[t] = fmaxf(partial[t], partial[t + step]);
+        __syncthreads();
+    }
+    return partial[0];
+}
 __device__ inline float sigmoid(float x) {
     return 1.f / (1.f + expf(-x));
 }
@@ -137,6 +149,7 @@ template <class T> void add(Buf<T> &x, const Buf<T> &y) {
 __global__ void swiglu7(const B *, B *, int, size_t);
 #endif
 void attention(B *, B *, B *, B *, float *, int, int, int, int, VideoBlocks = {});
+bool supportsSageAttention();
 // One workspace per attention call, reused across KV heads and query tiles.
 struct VideoSelector {
     VideoSelector(VideoBlocks, int pages);

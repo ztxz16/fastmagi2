@@ -104,17 +104,10 @@ __global__ void causal(const B *q, const B *k, const B *v, B *y) {
         s[j] = a * .0625f;
         m = fmaxf(m, s[j]);
     }
-    __shared__ float mx[256];
-    mx[d] = m;
-    __syncthreads();
-    for (int j = 128; j; j >>= 1) {
-        if (d < j)
-            mx[d] = fmaxf(mx[d], mx[d + j]);
-        __syncthreads();
-    }
+    m = blockMax256(m);
     float den = 0;
     for (int j = d; j <= t; j += 256) {
-        s[j] = expf(s[j] - mx[0]);
+        s[j] = expf(s[j] - m);
         den += s[j];
     }
     den = blockSum(den);

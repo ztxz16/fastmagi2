@@ -577,8 +577,8 @@ Latents denoise(const fs::path &root, const Layout &l, const vector<float> &text
     Sequence seq(l, o);
     if (o.videoKeep != 100) {
         if (seq.blocks.active())
-            fprintf(stderr, "experimental sparse attention, %d/%d video blocks per query head\n", seq.blocks.keep,
-                    seq.blocks.count);
+            fprintf(stderr, "experimental sparse attention, %d/%d video blocks per query head, %s\n",
+                    seq.blocks.keep, seq.blocks.count, seq.blocks.sage ? "Sage INT8 QK / FP8 PV" : "BF16");
         else
             fprintf(stderr, "using full attention, all video blocks kept\n");
     }

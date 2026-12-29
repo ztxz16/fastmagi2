@@ -8,6 +8,10 @@ FlashInfer is included under Apache-2.0 (third_party/flashinfer/LICENSE).
 The MIT notices for cpp-httplib and json11 are in third_party/FastH3.txt.
 The bundled json11 writer iterates over keys by reference.
 
+The optional sparse quantized attention kernel follows the SageAttention2
+algorithm by the SageAttention team (Apache-2.0).
+https://github.com/thu-ml/SageAttention
+
 MAGI-2 was developed by SandAI. Text formatting, decoder constants and model
 architecture follow SandAI-org/MAGI-2 at bb7cae9e. See third_party/magi for
 the model agreement, notices and acknowledgments. This source tree does not
