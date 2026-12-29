@@ -84,5 +84,6 @@ void writeVideo(const Options &, const Layout &, const vector<unsigned char> &, 
 #ifdef MAGI_SELF_TESTS
 void selftest();
 void testAttention();
+bool testTensorParallel(Checkpoint &, Options);
 #endif
 } // namespace magi

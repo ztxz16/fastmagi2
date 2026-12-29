@@ -1,6 +1,9 @@
 #include "device.cuh"
+#include "tensor_plan.h"
 #include <random>
 #include <chrono>
+#include <cstring>
+#include <optional>
 
 namespace magi {
 namespace {
@@ -9,6 +12,7 @@ struct Sequence {
     int sizes[3]{}, n = 0, clean = 0;
     Buf<float> rope;
     VideoBlocks blocks;
+    Sequence() = default;
     Sequence(const Layout &l, const Options &o)
         : sizes{l.video(), l.audio, l.text}, n(l.total()), rope(l.angles()), blocks(videoBlocks(l, o)) {}
 };
@@ -155,8 +159,8 @@ struct Branch {
         Buf<float> u(24 * seq.n);
         size_t pos = 0;
         for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < seq.sizes[i]; j += 4096) {
-                int rows = std::min(4096, seq.sizes[i] - j);
+            for (int j = 0; j < seq.sizes[i]; j += tp::alignment) {
+                int rows = std::min(tp::alignment, seq.sizes[i] - j);
                 Buf<float> z(rows * S);
                 normKernel<<<rows, 256>>>(state + (pos + j) * S, z.p, (float *)nullptr, S, 0, 1e-6f);
                 mm(z.p, w.p + (multi ? i : 0) * S * 24, u.p + 24 * (pos + j), rows, S, 24);
@@ -167,6 +171,8 @@ struct Branch {
         mixStreams<false><<<grid(inp.n), 256>>>(state, coeff.p, inp.p);
         pos = 0;
         for (int i = 0; i < 3; ++i) {
+            if (!seq.sizes[i])
+                continue;
             normKernel<<<seq.sizes[i], 256>>>(inp.p + pos * C, inp.p + pos * C, gamma.p + (m == 1 ? 0 : i * C), C,
                                               0, 1e-6f);
             pos += seq.sizes[i];
@@ -177,13 +183,14 @@ struct Branch {
         mixStreams<true><<<grid(inp.n), 256>>>(state, coeff.p, y.p);
     }
 };
+template <int Parts = 1>
 __global__ void qkRope(B *qkv, const float *qw, const float *kw, const float *angles, int nv, int na,
                        bool multi) {
-    int t = blockIdx.x / 72, h = blockIdx.x % 72, d = threadIdx.x;
-    B *ptr = qkv + size_t(t) * 10240 + h * 128;
+    int t = blockIdx.x / (72 / Parts), h = blockIdx.x % (72 / Parts), d = threadIdx.x;
+    B *ptr = qkv + size_t(t) * (tp::qkv / Parts) + h * 128;
     float a = float(ptr[d]);
     int m = multi ? int(t >= nv) + int(t >= nv + na) : 0;
-    float v = a * rsqrtf(blockSum(a * a) / 128 + 1e-6f) * (h < 64 ? qw : kw)[m * 128 + d];
+    float v = a * rsqrtf(blockSum(a * a) / 128 + 1e-6f) * (h < 64 / Parts ? qw : kw)[m * 128 + d];
     __shared__ float u[128];
     u[d] = v;
     __syncthreads();
@@ -210,33 +217,43 @@ __global__ void gateSink(B *y, const float *lse, const float *sinks, const float
         v = B(float(B(float(v) * mass)) * gate);
     packs[i] = pack;
 }
+template <int Parts>
+Buf<B> projectQKV(const Checkpoint &ck, const string &k, bool multi, const Sequence &seq, const B *x,
+                  const float *angles, int rank = -1) {
+    auto qkv = projection(ck, k + "linear_qkv", x, seq.n, C, tp::qkv / Parts, multi ? seq.sizes : nullptr, rank);
+    auto qw = read<float>(ck, k + "q_norm.weight", 128 * (multi ? 3 : 1)),
+         kw = read<float>(ck, k + "k_norm.weight", qw.n);
+    qkRope<Parts><<<seq.n * (72 / Parts), 128>>>(qkv.p, qw.p, kw.p, angles, seq.sizes[0], seq.sizes[1], multi);
+    return qkv;
+}
+Buf<float> attentionGate(const Checkpoint &ck, const string &k, bool multi, const Sequence &seq, const B *x) {
+    Buf<float> g(size_t(seq.n) * 64);
+    auto gw = read<float>(ck, k + "linear_g.weight", C * 64 * (multi ? 3 : 1));
+    auto input = convert<float>(x, size_t(seq.n) * C);
+    linearF32(input.p, gw.p, g.p, seq, C, 64, multi);
+    return g;
+}
+void finishAttention(const Checkpoint &ck, const string &k, bool multi, const Sequence &seq, B *state, Branch &a,
+                     Buf<B> y, Buf<float> lse, const float *gate) {
+    auto sinks = read<float>(ck, k + "sinks", 64);
+    gateSink<<<grid(y.n / 4), 256>>>(y.p, lse.p, sinks.p, gate, y.n);
+    a.finish(state, projection(ck, k + "linear_proj", y.p, seq.n, tp::query, C, multi ? seq.sizes : nullptr));
+}
 void attnBlock(const Checkpoint &ck, const string &p, bool multi, const Sequence &seq, B *state,
                ExpertPipeline &pipeline) {
     Branch a(ck, p + "mhc_attn", multi, p + "attention.pre_norm", multi ? 3 : 1, state, seq);
-    int n = seq.n;
-    auto sizes = multi ? seq.sizes : nullptr;
     string k = p + "attention.";
-    auto qkv = projection(ck, k + "linear_qkv", a.inp.p, n, C, 10240, sizes);
-    auto qw = read<float>(ck, k + "q_norm.weight", 128 * (multi ? 3 : 1)),
-         kw = read<float>(ck, k + "k_norm.weight", qw.n);
-    qkRope<<<n * 72, 128>>>(qkv.p, qw.p, kw.p, seq.rope.p, seq.sizes[0], seq.sizes[1], multi);
-    Buf<B> y(size_t(n) * 8192);
-    Buf<float> lse(size_t(n) * 64), g(lse.n);
+    auto qkv = projectQKV<1>(ck, k, multi, seq, a.inp.p, seq.rope.p);
+    Buf<B> y(size_t(seq.n) * tp::query);
+    Buf<float> lse(size_t(seq.n) * 64);
     pipeline.attend(qkv.p, y.p, lse.p, seq.blocks);
     qkv = {};
-    auto gw = read<float>(ck, k + "linear_g.weight", C * 64 * (multi ? 3 : 1)),
-         sinks = read<float>(ck, k + "sinks", 64);
-    auto input = convert<float>(a.inp.p, a.inp.n);
-    linearF32(input.p, gw.p, g.p, seq, C, 64, multi);
-    input = {};
-    gateSink<<<grid(y.n / 4), 256>>>(y.p, lse.p, sinks.p, g.p, y.n);
-    a.finish(state, projection(ck, k + "linear_proj", y.p, n, 8192, C, sizes));
+    auto gate = attentionGate(ck, k, multi, seq, a.inp.p);
+    finishAttention(ck, k, multi, seq, state, a, std::move(y), std::move(lse), gate.p);
 }
-void mlpBlock(const Checkpoint &ck, const string &p, bool dense, const Sequence &seq, B *state,
-              ExpertPipeline &pipeline, int layer) {
-    Branch a(ck, p + "mhc_mlp", dense, p + "mlp.pre_norm", 3, state, seq);
+void finishMLP(const Checkpoint &ck, const string &k, bool dense, const Sequence &seq, B *state, Branch &a,
+               Buf<B> h) {
     int n = seq.n;
-    string k = p + "mlp.";
     auto ffn = [&](string key, int dim, const int *sizes) {
         auto gu = projection(ck, k + key + "gate_up_proj", a.inp.p, n, C, dim * 2, sizes);
         Buf<B> hidden(size_t(n) * dim);
@@ -247,10 +264,6 @@ void mlpBlock(const Checkpoint &ck, const string &p, bool dense, const Sequence 
     if (dense)
         a.finish(state, ffn("", 16384, seq.sizes));
     else {
-        auto split = projection(ck, k + "split_linear", a.inp.p, n, C, 8192, nullptr);
-        Buf<B> h(split.n);
-        pipeline.run(layer, split.p, h.p);
-        split = {};
         auto routed = projection(ck, k + "merge_linear", h.p, n, 8192, C, nullptr);
         h = {};
         auto shared = ffn("shared_", 2048, nullptr);
@@ -259,8 +272,233 @@ void mlpBlock(const Checkpoint &ck, const string &p, bool dense, const Sequence 
         a.finish(state, std::move(routed));
     }
 }
+void mlpBlock(const Checkpoint &ck, const string &p, bool dense, const Sequence &seq, B *state,
+              ExpertPipeline &pipeline, int layer) {
+    Branch a(ck, p + "mhc_mlp", dense, p + "mlp.pre_norm", 3, state, seq);
+    string k = p + "mlp.";
+    Buf<B> h;
+    if (!dense) {
+        auto split = projection(ck, k + "split_linear", a.inp.p, seq.n, C, 8192, nullptr);
+        h = Buf<B>(split.n);
+        pipeline.run(layer, split.p, h.p);
+    }
+    finishMLP(ck, k, dense, seq, state, a, std::move(h));
+}
+
+// The residual streams stay sequence-sharded for the entire denoising step.
+// Gather the normalized input for the two column-parallel projections. After
+// attention or routing, transpose the head partition back to a row partition.
+// This avoids summing independently rounded partial dot products across GPUs.
+struct TransformerStep {
+    struct Part {
+        Sequence seq;
+        int begin = 0;
+        Buf<B> state, heads;
+        Buf<float> lse, gate;
+        std::optional<Branch> branch;
+    };
+    std::array<Part, tp::ranks> parts;
+    ExpertPipeline &pipeline;
+    const Sequence &seq;
+    int base;
+    B *state;
+
+    TransformerStep(ExpertPipeline &p, const Sequence &s, int device, B *x)
+        : pipeline(p), seq(s), base(device), state(x) {}
+    ~TransformerStep() {
+        if (!pipeline.tensorParallel())
+            return;
+        // Also release partially constructed ranks on their owning device.
+        for (int r = tp::ranks - 1; r >= 0; --r) {
+            cudaSetDevice(base + r);
+            parts[r] = {};
+        }
+    }
+    void scatter() {
+        if (!pipeline.tensorParallel())
+            return;
+        pipeline.eachRank([&](int r, const Checkpoint &) {
+            auto &a = parts[r];
+            a.begin = tp::boundary(r, seq.sizes[0]);
+            a.seq.n = tp::rows(r, seq.sizes[0], seq.n);
+            a.seq.sizes[0] = tp::boundary(r + 1, seq.sizes[0]) - a.begin;
+            if (r == tp::ranks - 1) {
+                a.seq.sizes[1] = seq.sizes[1];
+                a.seq.sizes[2] = seq.sizes[2];
+            }
+            if (!r) {
+                a.state.p = state;
+                a.seq.rope = seq.rope;
+            } else {
+                a.state = Buf<B>(size_t(a.seq.n) * S);
+                a.seq.rope = Buf<float>(seq.rope.n);
+                GPU(cudaMemcpyPeerAsync(a.state.p, base + r, state + size_t(a.begin) * S, base,
+                                        a.state.n * sizeof(B)));
+                GPU(cudaMemcpyPeerAsync(a.seq.rope.p, base + r, seq.rope.p, base, seq.rope.n * sizeof(float)));
+            }
+        });
+    }
+    void gather() {
+        if (!pipeline.tensorParallel())
+            return;
+        pipeline.eachRank([&](int r, const Checkpoint &) {
+            auto &a = parts[r];
+            if (r)
+                GPU(cudaMemcpyPeerAsync(state + size_t(a.begin) * S, base, a.state.p, base + r,
+                                        a.state.n * sizeof(B)));
+        });
+    }
+    Buf<B> inputs(int r) const {
+        Buf<B> all(size_t(seq.n) * C);
+        for (int i = 0; i < tp::ranks; ++i) {
+            int src = (r + i) % tp::ranks;
+            const auto &a = parts[src];
+            B *dst = all.p + size_t(a.begin) * C;
+            const auto &x = a.branch->inp;
+            if (src == r)
+                GPU(cudaMemcpyAsync(dst, x.p, x.n * sizeof(B), cudaMemcpyDeviceToDevice));
+            else
+                GPU(cudaMemcpyPeerAsync(dst, base + r, x.p, base + src, x.n * sizeof(B)));
+        }
+        return all;
+    }
+    template <class T> Buf<T> collect(int r, int width, Buf<T> Part::*field) const {
+        const int rows = parts[r].seq.n, cols = width / tp::ranks;
+        Buf<T> y(size_t(rows) * width), tmp(size_t(rows) * cols);
+        for (int i = 0; i < tp::ranks; ++i) {
+            int src = (r + i) % tp::ranks;
+            const T *x = (parts[src].*field).p + size_t(parts[r].begin) * cols;
+            if (src != r) {
+                GPU(cudaMemcpyPeerAsync(tmp.p, base + r, x, base + src, tmp.n * sizeof(T)));
+                x = tmp.p;
+            }
+            size_t pitch = cols * sizeof(T);
+            GPU(cudaMemcpy2DAsync(y.p + src * cols, width * sizeof(T), x, pitch, pitch, rows,
+                                  cudaMemcpyDeviceToDevice));
+        }
+        return y;
+    }
+    void attentionLayer(const string &p, bool multi) {
+        string k = p + "attention.";
+        pipeline.eachRank([&](int r, const Checkpoint &ck) {
+            auto &a = parts[r];
+            a.heads = {};
+            a.branch.emplace(ck, p + "mhc_attn", multi, k + "pre_norm", multi ? 3 : 1, a.state.p, a.seq);
+        });
+        pipeline.eachRank([&](int r, const Checkpoint &ck) {
+            auto &a = parts[r];
+            auto input = inputs(r);
+            // The narrow FP32 GEMM uses different reductions at different
+            // row counts. Preserve the full shape and distribute its 64 logits.
+            if (!r)
+                a.gate = attentionGate(ck, k, multi, seq, input.p);
+            auto qkv = projectQKV<tp::ranks>(ck, k, multi, seq, input.p, a.seq.rope.p, r);
+            input = {};
+            constexpr int q = tp::query / tp::ranks, kv = tp::kv / tp::ranks;
+            a.heads = Buf<B>(size_t(seq.n) * q);
+            a.lse = Buf<float>(size_t(seq.n) * (q / 128));
+            attention(qkv.p, qkv.p + q, qkv.p + q + kv, a.heads.p, a.lse.p, seq.n, q / 128, kv / 128, q + 2 * kv,
+                      seq.blocks);
+        });
+        pipeline.eachRank([&](int r, const Checkpoint &ck) {
+            auto &a = parts[r];
+            auto y = collect(r, tp::query, &Part::heads);
+            auto lse = collect(r, 64, &Part::lse);
+            if (r) {
+                a.gate = Buf<float>(lse.n);
+                GPU(cudaMemcpyPeerAsync(a.gate.p, base + r, parts[0].gate.p + size_t(a.begin) * 64, base,
+                                        lse.n * sizeof(float)));
+            }
+            finishAttention(ck, k, multi, a.seq, a.state.p, *a.branch, std::move(y), std::move(lse), a.gate.p);
+            a.branch.reset();
+        });
+    }
+    void mlpLayer(const string &p, bool dense, int layer) {
+        string k = p + "mlp.";
+        pipeline.eachRank([&](int r, const Checkpoint &ck) {
+            auto &a = parts[r];
+            a.heads = {};
+            a.lse = {};
+            a.gate = {};
+            if (dense)
+                return mlpBlock(ck, p, true, a.seq, a.state.p, pipeline, layer);
+            a.branch.emplace(ck, p + "mhc_mlp", false, k + "pre_norm", 3, a.state.p, a.seq);
+        });
+        if (dense)
+            return;
+        pipeline.eachRank([&](int r, const Checkpoint &ck) {
+            auto split = projection(ck, k + "split_linear", inputs(r).p, seq.n, C, 8192 / tp::ranks, nullptr);
+            parts[r].heads = Buf<B>(split.n);
+            pipeline.localExperts(r, layer, split.p, parts[r].heads.p);
+        });
+        pipeline.eachRank([&](int r, const Checkpoint &ck) {
+            auto &a = parts[r];
+            finishMLP(ck, k, false, a.seq, a.state.p, *a.branch, collect(r, 8192, &Part::heads));
+            a.branch.reset();
+        });
+    }
+    void run(const Checkpoint &ck, int layer) {
+        string p = "block.layers." + std::to_string(layer) + ".";
+        bool dense = layer < 2 || layer >= 38;
+        if (pipeline.tensorParallel()) {
+            attentionLayer(p, dense);
+            mlpLayer(p, dense, layer);
+        } else {
+            attnBlock(ck, p, dense, seq, state, pipeline);
+            mlpBlock(ck, p, dense, seq, state, pipeline, layer);
+        }
+        GPU(cudaGetLastError());
+    }
+};
 } // namespace
 #ifdef MAGI_SELF_TESTS
+// Include a short text panel, a partial page and a nonuniform last rank.
+// The two layers exercise both projection layouts and both attention modes.
+bool testTensorParallel(Checkpoint &ck, Options o) {
+    o.width = 640;
+    o.height = 400;
+    o.fps = 12.5;
+    o.seconds = 5.44;
+    o.steps = 1;
+    o.videoKeep = 20;
+    Layout layout(o, 96);
+    Sequence seq(layout, o);
+    auto run = [&](bool split) {
+        Options config = o;
+        config.expertGpus = split ? tp::ranks : 1;
+        ExpertPipeline pipeline(ck, config, seq.n, seq.sizes[0]);
+        if (split && !pipeline.tensorParallel())
+            return vector<B>{};
+        Adapters adapter(ck);
+        std::mt19937 gen(21);
+        std::normal_distribution<float> normal;
+        Buf<float> inputs[3];
+        for (int i = 0; i < 3; ++i) {
+            vector<float> x(seq.sizes[i] * adapter.dims[i]);
+            for (auto &v : x)
+                v = normal(gen);
+            inputs[i] = Buf<float>(x);
+        }
+        float t[] = {1, 1, 0};
+        auto state = adapter.embed(seq, inputs, t);
+        TransformerStep step(pipeline, seq, o.device, state.p);
+        step.scatter();
+        seq.blocks = {};
+        step.run(ck, 0);
+        seq.blocks = videoBlocks(layout, o);
+        step.run(ck, 2);
+        step.gather();
+        return state.host();
+    };
+    auto actual = run(true);
+    if (actual.empty())
+        return false;
+    auto ref = run(false);
+    require(actual.size() == ref.size() && !std::memcmp(actual.data(), ref.data(), ref.size() * sizeof(B)),
+            "TP4 residual streams differ");
+    return true;
+}
+
 void testAttention() {
     // Non-power-of-two sequence, packed QKV stride, non-trivial GQA mapping.
     constexpr int n = 19;
@@ -272,7 +510,7 @@ void testAttention() {
         for (int j = 0; j < 48; ++j)
             rot[i * 96 + j] = 1;
         for (int j = 0; j < 10240; ++j)
-            src[i * 10240 + j] = j < 9216 ? 1.f : float((j - 9216) / 128 + i);
+            src[i * 10240 + j] = j < 9216 ? 1.f : (j % 2 ? -1.f : 1.f) * ((j - 9216) / 128 + i);
     }
     Buf<float> in(src), w(weights), a(rot), lse(n * 64);
     auto qkv = convert<B>(in.p, in.n);
@@ -293,9 +531,25 @@ void testAttention() {
     attention(qkv.p, qkv.p + 8192, qkv.p + 9216, out.p, lse.p, n, 64, 8, 10240);
     got = download(out);
     for (int i = 0; i < n * 8192; ++i)
-        require(got[i] == 9 + (i / 1024) % 8, "packed GQA");
+        require(got[i] == (i % 2 ? -1 : 1) * (9 + (i / 1024) % 8), "packed GQA");
     for (float x : lse.host())
         require(std::abs(x - std::log2(float(n))) < 1e-4f, "log2 LSE");
+
+    // Alternate signs within each pack and change gates at head boundaries.
+    vector<float> gates(n * 64), sinks(64);
+    for (int i = 0; i < n * 64; ++i)
+        gates[i] = (i % 7 - 3) * .5f;
+    for (int i = 0; i < 64; ++i)
+        sinks[i] = (i % 5) * .75f;
+    Buf<float> g(gates), sink(sinks);
+    gateSink<<<grid(out.n / 4), 256>>>(out.p, lse.p, sink.p, g.p, out.n);
+    auto result = download(out);
+    for (int i = 0; i < n * 8192; ++i) {
+        int j = i / 128;
+        float mass = n / (n + std::exp(sinks[j % 64]));
+        float gate = 1.f / (1.f + std::exp(-gates[j]));
+        require(result[i] == float(B(float(B(got[i] * mass)) * gate)), "attention sink and gate");
+    }
 }
 #endif
 DeviceSession::DeviceSession(int device) : id(device) {
@@ -329,7 +583,7 @@ Latents denoise(const fs::path &root, const Layout &l, const vector<float> &text
             fprintf(stderr, "using full attention, video block count outside sparse range or all blocks kept\n");
     }
     Adapters adapter(ck);
-    ExpertPipeline pipeline(ck, o, seq.n);
+    ExpertPipeline pipeline(ck, o, seq.n, seq.sizes[0]);
     auto noise = [&](size_t n, uint64_t stream) {
         std::mt19937_64 gen(o.seed ^ stream);
         std::normal_distribution<float> normal;
@@ -356,12 +610,12 @@ Latents denoise(const fs::path &root, const Layout &l, const vector<float> &text
         auto start = std::chrono::steady_clock::now();
         float t[] = {shift(step, 7), shift(step, 3), 0};
         auto state = adapter.embed(seq, x, t);
-        for (int layer = 0; layer < 40; layer++) {
-            string p = "block.layers." + std::to_string(layer) + ".";
-            bool dense = layer < 2 || layer >= 38;
-            attnBlock(ck, p, dense, seq, state.p, pipeline);
-            mlpBlock(ck, p, dense, seq, state.p, pipeline, layer);
-            GPU(cudaGetLastError());
+        {
+            TransformerStep blocks(pipeline, seq, o.device, state.p);
+            blocks.scatter();
+            for (int layer = 0; layer < 40; ++layer)
+                blocks.run(ck, layer);
+            blocks.gather();
         }
         float dt[] = {t[0] - shift(step + 1, 7), t[1] - shift(step + 1, 3)};
         adapter.update(seq, x, state.p, dt);

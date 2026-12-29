@@ -158,11 +158,14 @@ class ExpertPipeline {
     std::unique_ptr<Impl> impl;
 
   public:
-    ExpertPipeline(Checkpoint &, const Options &, int rows);
+    ExpertPipeline(Checkpoint &, const Options &, int rows, int videoRows = 0);
     ~ExpertPipeline();
     void run(int layer, const B *input, B *output);
     void attend(B *qkv, B *y, float *lse, VideoBlocks blocks = {});
+    bool tensorParallel() const;
+    void eachRank(const std::function<void(int, const Checkpoint &)> &);
+    void localExperts(int rank, int layer, const B *input, B *output);
 };
-Buf<B> projection(const Checkpoint &, const string &, const B *, int, int, int, const int *);
+Buf<B> projection(const Checkpoint &, const string &, const B *, int, int, int, const int *, int qkvRank = -1);
 void validateNV(const Checkpoint &);
 } // namespace magi

@@ -2,6 +2,7 @@
 #include "host.h"
 #include "placement.h"
 #include "disk_reader.h"
+#include "tensor_plan.h"
 #include <array>
 #include <optional>
 #include <set>
@@ -115,8 +116,6 @@ void uploadHeads(const Checkpoint &ck, int layer, int first, int n, Slot &s, cud
     auto &a = s.slice;
     a.first = first;
     a.count = n;
-    if (first)
-        a.outputHeads = n;
     // The host tier covers the prefix of the bank. Give precedence to
     // scales (always required), then to the finer-grained W2 reads.
     a.gateScale = copy("W_gate_up.weight_scale", gateBytes / 8);
@@ -129,11 +128,51 @@ void uploadHeads(const Checkpoint &ck, int layer, int first, int n, Slot &s, cud
     if (disk)
         disk->flush(batch, stream);
 }
+bool isBackbone(const string &key) {
+    return key.rfind("block.layers.", 0) == 0 && key.find(".moe_mlp.W_") == string::npos &&
+           key.find(".comfy_quant") == string::npos;
+}
+
+// The NVFP4 scale tiles span 128 output rows. Each sliced Q, K, V and
+// expert input panel is a multiple of that size, including multimodal banks.
+void tensorWeights(const Checkpoint &ck, Checkpoint &local, int rank) {
+    for (const auto &[key, src] : ck.table) {
+        if (!isBackbone(key) || key.find(".moe_mlp.router.") != string::npos)
+            continue;
+        auto &t = local.table.emplace(key, src).first->second;
+        t.resident.reset();
+        bool qkv = key.find(".attention.linear_qkv.") != string::npos;
+        if ((!qkv && key.find(".mlp.split_linear.") == string::npos) || (t.type != "U8" && t.type != "F8_E4M3") ||
+            t.shape.size() != 2)
+            continue;
+        int span = qkv ? tp::qkv : 8192;
+        require((t.shape[0] == span || (qkv && t.shape[0] == 3 * span)) &&
+                    t.shape[1] == (t.type == "U8" ? 3072 : 384) && t.bytes == size_t(t.shape[0]) * t.shape[1],
+                "invalid projection " + key);
+        Buf<U> shard(t.bytes / tp::ranks);
+        size_t pitch = t.shape[1];
+        for (int i = 0; i < t.shape[0]; i += span) {
+            auto copy = [&](int srcRow, int dstRow, int count) {
+                GPU(cudaMemcpy(shard.p + (i / tp::ranks + dstRow) * pitch, t.data + (i + srcRow) * pitch,
+                               count * pitch, cudaMemcpyHostToDevice));
+            };
+            if (qkv)
+                tp::qkvPanels(rank, tp::ranks, copy);
+            else
+                copy(rank * (span / tp::ranks), 0, span / tp::ranks);
+        }
+        t.shape[0] /= tp::ranks;
+        t.bytes = shard.n;
+        t.resident = shard.owner;
+    }
+}
+
 struct Shard {
     std::unique_ptr<DeviceSession> secondary;
     const Checkpoint &ck;
-    Checkpoint routers;
-    int first, n, rows, owner, device, cached, slots;
+    Checkpoint local;
+    int rows, owner, device;
+    int first = 0, n = 0, cached = 0, slots = 0;
     Transfer upload, peer;
     std::unique_ptr<Slot[]> banks;
     Buf<B> input, partial;
@@ -141,19 +180,24 @@ struct Shard {
     std::future<void> pending;
     int iteration = 0;
     size_t active = 0, sparseLayers = 0, repairs = 0;
-    Shard(const Checkpoint &ck, const Options &o, int rank, int rows)
-        : secondary(rank ? std::make_unique<DeviceSession>(o.device + rank) : nullptr), ck(ck),
-          first(rank * ((heads - o.cpuHeads) / o.expertGpus)), n((heads - o.cpuHeads) / o.expertGpus), rows(rows),
-          owner(o.device), device(owner + rank) {
+    Shard(const Checkpoint &ck, int owner, int rank, int rows)
+        : secondary(rank ? std::make_unique<DeviceSession>(owner + rank) : nullptr), ck(ck), rows(rows),
+          owner(owner), device(owner + rank) {}
+    void configureExperts(const Options &o, int video) {
+        int rank = device - owner;
+        n = (heads - o.cpuHeads) / o.expertGpus;
+        first = rank * n;
         size_t free, total;
         GPU(cudaMemGetInfo(&free, &total));
-        if (rank) {
+        if (video)
+            tensorWeights(ck, local, rank);
+        if (rank || video) {
             // Secondary devices must never follow a resident pointer on the
             // primary GPU. Keep local router tensors off the expert DMA path.
             for (int i = 0; i < layers; i++) {
                 for (auto suffix : {"router.weight", "router.expert_bias"}) {
                     auto key = prefix(i) + suffix;
-                    auto &t = routers.table.emplace(key, ck.at(key)).first->second;
+                    auto &t = local.table.emplace(key, ck.at(key)).first->second;
                     t.resident.reset();
                     if (o.steps > 1 && free >= 6 * GiB)
                         t.resident = Buf<U>(t.bytes, t.data).owner;
@@ -162,7 +206,13 @@ struct Shard {
             GPU(cudaMemGetInfo(&free, &total));
         }
         // Reserve room for the mHC streams, QKV/FFN, expert workspace and CUDA.
-        const size_t reserve = workspaceBytes(rows);
+        // Peers outside TP need only their compact input/output, local expert
+        // workspace and possibly a slice of GQA. They never run the adapters.
+        size_t routed = size_t(rows) * n * width * 2 * sizeof(B);
+        size_t gqa = size_t(rows) * (tp::qkv + tp::query + 128) * sizeof(B) / o.expertGpus;
+        size_t reserve = rank ? 6 * GiB + routed + gqa : workspaceBytes(rows);
+        if (video)
+            reserve = tp::workspace(rank, video, rows);
         size_t bank = n * perHead;
         int available = free > reserve ? int((free - reserve) / bank) : 0;
         slots = available >= 2 ? 2 : 1;
@@ -174,10 +224,13 @@ struct Shard {
         if (o.streamWeights)
             disk = std::make_unique<DiskReader>(device, o.expertGpus);
         banks = std::make_unique<Slot[]>(cached + slots);
-        for (int i = 0; i < cached + slots; i++)
+        for (int i = 0; i < cached + slots; i++) {
             banks[i].bytes = Buf<U>(bank);
-        if (rank) {
-            input = Buf<B>(size_t(rows) * heads * width);
+            if (rank || video)
+                banks[i].slice.inputHeads = banks[i].slice.outputHeads = n;
+        }
+        if (rank && !video) {
+            input = Buf<B>(size_t(rows) * n * width);
             partial = Buf<B>(size_t(rows) * n * width);
         }
         GPU(cudaStreamSynchronize(nullptr));
@@ -255,16 +308,19 @@ struct Shard {
             };
         } else
             startNext();
-        if (first) {
+        // Only expert-parallel peers need staging. TP ranks already own
+        // their local activations and synchronize in eachRank().
+        if (input.p) {
             // Peer copies also work via the runtime's host staging on machines
             // without peer access. No kernels dereference another GPU's pointers.
             GPU(cudaMemcpyPeerAsync(input.p, device, x, owner, input.n * sizeof(B), peer.stream));
             GPU(cudaStreamSynchronize(peer.stream));
-            expertHeads(routers, prefix(layer), s.slice, input.p, partial.p, rows, disk ? &used : nullptr,
-                        before);
+            x = input.p;
+        }
+        expertHeads(local.table.empty() ? ck : local, prefix(layer), s.slice, x, partial.p ? partial.p : y, rows,
+                    disk ? &used : nullptr, before);
+        if (partial.p)
             GPU(cudaMemcpyPeerAsync(y, owner, partial.p, device, partial.n * sizeof(B), nullptr));
-        } else
-            expertHeads(ck, prefix(layer), s.slice, x, y, rows, disk ? &used : nullptr, before);
         if (disk) {
             auto &b = disk->banks[layer];
             bool canSkip = !stream::resident(layer, cached, layers) &&
@@ -282,7 +338,7 @@ struct Shard {
         GPU(cudaEventRecord(s.consumed.ev, nullptr));
         if (more && &slot(next) == &s)
             stage(next);
-        if (first)
+        if (partial.p)
             GPU(cudaStreamSynchronize(nullptr));
     }
 };
@@ -404,22 +460,48 @@ void validatePlacement(const Options &o) {
         require(cpuSupported(), "CPU experts require x86-64, GCC 12+, OpenMP and AVX-512 BF16, VL, BW and FMA");
 }
 
+static bool bidirectionalPeer(int a, int b) {
+    int ab = 0, ba = 0;
+    GPU(cudaDeviceCanAccessPeer(&ab, a, b));
+    GPU(cudaDeviceCanAccessPeer(&ba, b, a));
+    return ab && ba;
+}
+
+// Split GQA has already checked the links from the primary to each peer.
+// TP additionally needs a common SM version and links among all peers.
+static bool tensorAvailable(const Options &o, int video) {
+    if (o.expertGpus != tp::ranks || o.autoHeads || o.cpuHeads || o.streamWeights ||
+        video < tp::ranks * tp::alignment)
+        return false;
+    cudaDeviceProp base{};
+    GPU(cudaGetDeviceProperties(&base, o.device));
+    for (int i = 1; i < tp::ranks; ++i) {
+        int dev = o.device + i;
+        cudaDeviceProp prop{};
+        GPU(cudaGetDeviceProperties(&prop, dev));
+        if (prop.major != base.major || prop.minor != base.minor)
+            return false;
+        for (int j = 1; j < i; ++j)
+            if (!bidirectionalPeer(dev, o.device + j))
+                return false;
+    }
+    return true;
+}
+
 static void cacheBackbone(Checkpoint &ck, const Options &o, int rows) {
+    if (o.steps < 2)
+        return;
     size_t free, total;
     GPU(cudaMemGetInfo(&free, &total));
     size_t reserved = workspaceBytes(rows) + 2 * perHead * ((heads - o.cpuHeads) / o.expertGpus);
     size_t bytes = 0;
-    auto eligible = [&](const string &key) {
-        return key.rfind("block.layers.", 0) == 0 && key.find(".moe_mlp.W_") == string::npos &&
-               key.find(".comfy_quant") == string::npos;
-    };
     for (auto &[name, t] : ck.table)
-        if (eligible(name))
+        if (isBackbone(name))
             bytes += t.bytes;
-    if (bytes + reserved > free || o.steps < 2)
+    if (bytes + reserved > free)
         return;
     for (auto &[name, t] : ck.table)
-        if (eligible(name)) {
+        if (isBackbone(name)) {
             t.resident = Buf<U>(t.bytes, t.data).owner;
             if (o.streamWeights)
                 t.releasePages();
@@ -437,8 +519,11 @@ struct ExpertPipeline::Impl {
     vector<Buf<B>> received;
     vector<std::unique_ptr<Worker>> workers;
     bool splitAttention = false, streaming = false;
+    int video = 0;
     int steps;
-    Impl(Checkpoint &ck, Options o, int rows) : weights(ck), rows(rows), steps(o.steps) {
+    Impl(Checkpoint &ck, Options o, int rows, int videoRows) : weights(ck), rows(rows), steps(o.steps) {
+        if (o.autoHeads)
+            o.cpuHeads = 0;
         validatePlacement(o);
         if (!o.cpuThreads)
             o.cpuThreads = o.autoHeads ? physicalCores() : 32;
@@ -449,8 +534,34 @@ struct ExpertPipeline::Impl {
             fprintf(stderr, "streaming weights, available host %.2f GiB\n", double(budget) / GiB);
         if (!streaming && o.cpuHeads < heads)
             pinned.prepare(ck, o.device, o.steps);
-        cacheBackbone(ck, o, rows);
 
+        // GQA groups are independent of the CPU expert split. Start the GPU
+        // workers before the first attention, even when calibration is pending.
+        if (o.cpuHeads < heads) {
+            primary = std::make_unique<Shard>(ck, o.device, 0, rows);
+            splitAttention = rows >= 12288 && o.expertGpus > 1 && o.expertGpus <= 8;
+            for (int rank = 1; rank < o.expertGpus; rank++) {
+                splitAttention = splitAttention && bidirectionalPeer(o.device, o.device + rank);
+                auto &w = workers.emplace_back(std::make_unique<Worker>());
+                w->submit([&, rank] { w->state = std::make_unique<Shard>(ck, o.device, rank, rows); }).get();
+            }
+        }
+        if (splitAttention && tensorAvailable(o, videoRows)) {
+            // Probe on the owning threads, after all device contexts exist.
+            std::array<bool, tp::ranks> fits{};
+            parallel([&](Shard &, int rank) {
+                size_t free, total;
+                GPU(cudaMemGetInfo(&free, &total));
+                fits[rank] =
+                    free >= tp::workspace(rank, videoRows, rows) + 2 * GiB + (heads / tp::ranks) * perHead;
+            });
+            if (std::find(fits.begin(), fits.end(), false) == fits.end()) {
+                video = videoRows;
+                fprintf(stderr, "TP4 head-sharded QKV and MoE, sequence-parallel output and FFN\n");
+            }
+        }
+        if (!video)
+            cacheBackbone(ck, o, rows);
         if (o.autoHeads) {
             if (!streaming && cpuSupported() && o.expertGpus < heads) {
                 pending = o;
@@ -463,7 +574,6 @@ struct ExpertPipeline::Impl {
     }
     std::optional<Options> pending;
     void configure(const Options &o) {
-        auto &ck = weights;
         if (o.cpuHeads) {
             if (!cpu)
                 cpu = std::make_unique<Worker>();
@@ -475,17 +585,9 @@ struct ExpertPipeline::Impl {
         }
         if (o.cpuHeads == heads)
             return;
-        splitAttention = rows >= 12288 && o.expertGpus > 1 && o.expertGpus <= 8;
-        for (int rank = 1; rank < o.expertGpus; rank++) {
-            int a = 0, b = 0;
-            GPU(cudaDeviceCanAccessPeer(&a, o.device, o.device + rank));
-            GPU(cudaDeviceCanAccessPeer(&b, o.device + rank, o.device));
-            splitAttention &= a && b;
-            auto &w = workers.emplace_back(std::make_unique<Worker>());
-            w->submit([&, rank] { w->state = std::make_unique<Shard>(ck, o, rank, rows); }).get();
+        for (int rank = 1; !video && rank < o.expertGpus; rank++)
             received.emplace_back(size_t(rows) * width * ((heads - o.cpuHeads) / o.expertGpus));
-        }
-        primary = std::make_unique<Shard>(ck, o, 0, rows);
+        parallel([&](Shard &s, int) { s.configureExperts(o, video); });
         if (streaming) {
             size_t count = layers - primary->cached;
             for (auto &w : workers)
@@ -575,8 +677,16 @@ struct ExpertPipeline::Impl {
     void gpu(int l, const B *x, B *y) {
         if (workers.empty())
             return primary->run(l, x, y, steps);
-        parallel([&](Shard &s, int rank) { s.run(l, x, rank ? received[rank - 1].p : y, steps); });
         const size_t stride = width * primary->n;
+        // Each peer consumes its slice before sending back an equally sized
+        // result. Reuse its receive buffer as the outbound staging area.
+        for (size_t j = 0; j < workers.size(); ++j)
+            GPU(cudaMemcpy2DAsync(received[j].p, stride * sizeof(B), x + (j + 1) * stride,
+                                  heads * width * sizeof(B), stride * sizeof(B), rows, cudaMemcpyDeviceToDevice));
+        parallel([&](Shard &s, int rank) {
+            auto buf = rank ? received[rank - 1].p : nullptr;
+            s.run(l, rank ? buf : x, rank ? buf : y, steps);
+        });
         for (size_t j = 0; j < workers.size(); ++j)
             GPU(cudaMemcpy2DAsync(y + (j + 1) * stride, heads * width * sizeof(B), received[j].p,
                                   stride * sizeof(B), stride * sizeof(B), primary->rows,
@@ -587,24 +697,22 @@ struct ExpertPipeline::Impl {
     void attend(B *qkv, B *y, float *lse, VideoBlocks blocks) {
         int n = rows;
         if (!splitAttention)
-            return attention(qkv, qkv + 8192, qkv + 9216, y, lse, n, 64, 8, 10240, blocks);
-        int parts = workers.size() + 1, q = 8192 / parts, kv = 1024 / parts, stride = q + 2 * kv;
+            return attention(qkv, qkv + tp::query, qkv + tp::query + tp::kv, y, lse, n, 64, 8, tp::qkv, blocks);
+        int parts = workers.size() + 1, q = tp::query / parts, kv = tp::kv / parts, stride = q + 2 * kv;
         size_t act = size_t(n) * q, logits = act / 128;
         Buf<B> packed(size_t(n) * stride * (parts - 1)), out(act * parts);
         Buf<float> logsum(logits * parts);
         for (int rank = 1; rank < parts; ++rank) {
             B *buf = packed.p + size_t(rank - 1) * n * stride;
-            auto pack = [&](int start, int target, int dim) {
-                GPU(cudaMemcpy2DAsync(buf + target, stride * sizeof(B), qkv + start + rank * dim,
-                                      10240 * sizeof(B), dim * sizeof(B), n, cudaMemcpyDeviceToDevice));
-            };
-            pack(0, 0, q);
-            pack(8192, q, kv);
-            pack(9216, q + kv, kv);
+            tp::qkvPanels(rank, parts, [&](int start, int target, int dim) {
+                GPU(cudaMemcpy2DAsync(buf + target, stride * sizeof(B), qkv + start, tp::qkv * sizeof(B),
+                                      dim * sizeof(B), n, cudaMemcpyDeviceToDevice));
+            });
         }
         parallel([&](Shard &s, int rank) {
             if (!rank)
-                return attention(qkv, qkv + 8192, qkv + 9216, out.p, logsum.p, n, 64 / parts, 8 / parts, 10240, blocks);
+                return attention(qkv, qkv + tp::query, qkv + tp::query + tp::kv, out.p, logsum.p, n, 64 / parts,
+                                 8 / parts, tp::qkv, blocks);
             Buf<B> data(size_t(n) * stride), z(act);
             Buf<float> denom(logits);
             // A default-stream peer copy can wait on the primary GPU's
@@ -613,23 +721,37 @@ struct ExpertPipeline::Impl {
             GPU(cudaMemcpyPeerAsync(data.p, s.device, packed.p + size_t(rank - 1) * data.n, s.owner,
                                     data.n * sizeof(B), s.peer.stream));
             GPU(cudaStreamSynchronize(s.peer.stream));
-            attention(data.p, data.p + q, data.p + q + kv, z.p, denom.p, n, 64 / parts, 8 / parts, stride, blocks);
+            attention(data.p, data.p + q, data.p + q + kv, z.p, denom.p, n, 64 / parts, 8 / parts, stride,
+                      blocks);
             GPU(cudaMemcpyPeerAsync(out.p + act * rank, s.owner, z.p, s.device, act * sizeof(B)));
             GPU(cudaMemcpyPeerAsync(logsum.p + logits * rank, s.owner, denom.p, s.device,
                                     logits * sizeof(float)));
             GPU(cudaStreamSynchronize(nullptr));
         });
         for (int rank = 0; rank < parts; ++rank) {
-            GPU(cudaMemcpy2DAsync(y + rank * q, 8192 * sizeof(B), out.p + rank * act, q * sizeof(B),
+            GPU(cudaMemcpy2DAsync(y + rank * q, tp::query * sizeof(B), out.p + rank * act, q * sizeof(B),
                                   q * sizeof(B), n, cudaMemcpyDeviceToDevice));
             GPU(cudaMemcpy2DAsync(lse + rank * (q / 128), 64 * sizeof(float), logsum.p + rank * logits,
                                   q / 128 * sizeof(float), q / 128 * sizeof(float), n, cudaMemcpyDeviceToDevice));
         }
     }
 };
-ExpertPipeline::ExpertPipeline(Checkpoint &ck, const Options &o, int n)
-    : impl(std::make_unique<Impl>(ck, o, n)) {}
+ExpertPipeline::ExpertPipeline(Checkpoint &ck, const Options &o, int n, int video)
+    : impl(std::make_unique<Impl>(ck, o, n, video)) {}
 ExpertPipeline::~ExpertPipeline() = default;
+bool ExpertPipeline::tensorParallel() const {
+    return impl->video != 0;
+}
+void ExpertPipeline::eachRank(const std::function<void(int, const Checkpoint &)> &fn) {
+    impl->parallel([&](Shard &s, int rank) {
+        fn(rank, s.local);
+        GPU(cudaStreamSynchronize(nullptr));
+    });
+}
+void ExpertPipeline::localExperts(int rank, int layer, const B *input, B *out) {
+    auto &s = rank ? impl->workers[rank - 1]->state : impl->primary;
+    s->run(layer - 2, input, out, impl->steps);
+}
 void ExpertPipeline::attend(B *qkv, B *y, float *lse, VideoBlocks blocks) {
     impl->attend(qkv, y, lse, blocks);
 }

@@ -1,6 +1,7 @@
 #include "device.cuh"
 #include "expert_gemm.cuh"
 #include "host.h"
+#include "tensor_plan.h"
 #include <climits>
 #include <cuda_fp8.h>
 #if CUDART_VERSION >= 12080
@@ -65,16 +66,19 @@ template <bool gateUp> void expandExperts(Packed weights, int start, Buf<B> &out
     else
         unpack<false, gateUp><<<grid(out.n / 16), 256>>>(weights, start, out.p, out.n / 2);
 }
-Buf<B> expandProjection(const Checkpoint &ck, const string &name, int n, int k) {
+Buf<B> expandProjection(const Checkpoint &ck, const string &name, int n, int k, int used) {
     const auto &w = ck.at(name + ".weight");
     const auto &scale = ck.at(name + ".weight_scale");
     require(w.shape == vector<int>{n, k / 2} && n % 128 == 0 && k % 64 == 0, "NVFP4 matrix shape " + name);
     w.check("U8", size_t(n) * k / 2);
     scale.check("F8_E4M3", size_t(n) * k / 16);
-    auto data = upload<U>(w), scales = upload<U>(scale);
+    // Video-only ranks do not need the audio and text panels. A complete
+    // panel ends on a scale tile boundary, so its prefix is contiguous.
+    auto prefix = [&](const Tensor &t) { return t.resident ? upload<U>(t) : Buf<U>(t.bytes / n * used, t.data); };
+    auto data = prefix(w), scales = prefix(scale);
     auto global = read<float>(ck, name + ".weight_scale_2", 1);
-    Buf<B> result(size_t(n) * k);
-    unpack<<<grid(result.n / 16), 256>>>({data.p, scales.p, global.p, n, k}, 0, result.p, result.n / 2);
+    Buf<B> result(size_t(used) * k);
+    unpack<<<grid(result.n / 16), 256>>>({data.p, scales.p, global.p, used, k}, 0, result.p, result.n / 2);
     return result;
 }
 constexpr int E = 256, D = expert::input, K = 8, F = expert::hidden, Heads = 16;
@@ -161,15 +165,39 @@ __global__ void swiglu7(const B *x, B *y, int dim, size_t n) {
         y[i] = B(expert::activate(x[t], x[t + dim]));
     }
 }
+// cuBLAS can split K differently for a narrow audio/text projection. Keep
+// the original output width for those two small GEMMs. Only this rank's
+// Q/K/V columns carry data, all the other columns are zero padding.
+static void modalityQKV(const B *x, const B *w, B *y, int n, int rank) {
+    constexpr int k = 6144, full = tp::qkv, local = full / tp::ranks;
+    Buf<B> padded(size_t(full) * k), tmp(size_t(n) * full);
+    padded.clear();
+    tp::qkvPanels(rank, tp::ranks, [&](int a, int b, int count) {
+        GPU(cudaMemcpyAsync(padded.p + a * k, w + b * k, count * k * sizeof(B), cudaMemcpyDeviceToDevice));
+    });
+    mm(x, padded.p, tmp.p, n, k, full);
+    tp::qkvPanels(rank, tp::ranks, [&](int a, int b, int count) {
+        GPU(cudaMemcpy2DAsync(y + b, local * sizeof(B), tmp.p + a, full * sizeof(B), count * sizeof(B), n,
+                              cudaMemcpyDeviceToDevice));
+    });
+}
 Buf<B> projection(const Checkpoint &ck, const string &name, const B *x, int rows, int in, int out,
-                  const int *sizes) {
+                  const int *sizes, int qkvRank) {
     int m = sizes ? 3 : 1;
-    auto w = expandProjection(ck, name, m * out, in);
+    int active = m;
+    while (active > 1 && !sizes[active - 1])
+        --active;
+    auto w = expandProjection(ck, name, m * out, in, active * out);
     Buf<B> y(size_t(rows) * out);
     size_t pos = 0;
-    for (int i = 0; i < m; ++i) {
+    for (int i = 0; i < active; ++i) {
         int n = sizes ? sizes[i] : rows;
-        mm(x + pos * in, w.p + size_t(i) * out * in, y.p + pos * out, n, in, out);
+        auto weights = w.p + size_t(i) * out * in;
+        if (i && qkvRank >= 0) {
+            require(in == 6144 && out == tp::qkv / tp::ranks && qkvRank < tp::ranks, "invalid TP QKV");
+            modalityQKV(x + pos * in, weights, y.p + pos * out, n, qkvRank);
+        } else
+            mm(x + pos * in, weights, y.p + pos * out, n, in, out);
         pos += n;
     }
     return y;
