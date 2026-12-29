@@ -1,5 +1,6 @@
 #pragma once
 #include "magi.h"
+#include "video_blocks.h"
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
@@ -135,7 +136,8 @@ template <class T> void add(Buf<T> &x, const Buf<T> &y) {
 }
 __global__ void swiglu7(const B *, B *, int, size_t);
 #endif
-void attention(B *, B *, B *, B *, float *, int, int, int, int);
+void attention(B *, B *, B *, B *, float *, int, int, int, int, VideoBlocks = {});
+void selectVideoBlocks(B *, B *, int, VideoBlocks, float *, B *, int *, int, VideoSample *);
 struct ExpertSlice {
     const U *gate, *gateScale, *down, *downScale;
     const float *gateGlobal, *downGlobal;
@@ -159,7 +161,7 @@ class ExpertPipeline {
     ExpertPipeline(Checkpoint &, const Options &, int rows);
     ~ExpertPipeline();
     void run(int layer, const B *input, B *output);
-    void attend(B *qkv, B *y, float *lse);
+    void attend(B *qkv, B *y, float *lse, VideoBlocks blocks = {});
 };
 Buf<B> projection(const Checkpoint &, const string &, const B *, int, int, int, const int *);
 void validateNV(const Checkpoint &);

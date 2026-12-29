@@ -6,9 +6,11 @@ namespace magi {
 namespace {
 constexpr int C = 6144, S = 4 * C;
 struct Sequence {
-    int sizes[3], n, clean = 0;
+    int sizes[3]{}, n = 0, clean = 0;
     Buf<float> rope;
-    Sequence(const Layout &l) : sizes{l.video(), l.audio, l.text}, n(l.total()), rope(l.angles()) {}
+    VideoBlocks blocks;
+    Sequence(const Layout &l, const Options &o)
+        : sizes{l.video(), l.audio, l.text}, n(l.total()), rope(l.angles()), blocks(videoBlocks(l, o)) {}
 };
 __global__ void inject(const float *x, const float *b, B *y, float t, size_t n, int clean) {
     size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
@@ -191,13 +193,22 @@ __global__ void qkRope(B *qkv, const float *qw, const float *kw, const float *an
     }
     ptr[d] = B(v);
 }
+struct alignas(8) GatePack {
+    B values[4];
+};
 __global__ void gateSink(B *y, const float *lse, const float *sinks, const float *g, size_t n) {
     size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
-    if (i < n) {
-        int j = i / 128;
-        float mass = sigmoid(lse[j] * .69314718056f - sinks[j % 64]);
-        y[i] = B(float(B(float(y[i]) * mass)) * sigmoid(g[j]));
-    }
+    if (i >= n / 4)
+        return;
+    // One warp per 128-wide head. Preserve both BF16 roundings.
+    int j = i / 32;
+    float mass = sigmoid(lse[j] * .69314718056f - sinks[j % 64]);
+    float gate = sigmoid(g[j]);
+    auto *packs = reinterpret_cast<GatePack *>(y);
+    auto pack = packs[i];
+    for (auto &v : pack.values)
+        v = B(float(B(float(v) * mass)) * gate);
+    packs[i] = pack;
 }
 void attnBlock(const Checkpoint &ck, const string &p, bool multi, const Sequence &seq, B *state,
                ExpertPipeline &pipeline) {
@@ -211,14 +222,14 @@ void attnBlock(const Checkpoint &ck, const string &p, bool multi, const Sequence
     qkRope<<<n * 72, 128>>>(qkv.p, qw.p, kw.p, seq.rope.p, seq.sizes[0], seq.sizes[1], multi);
     Buf<B> y(size_t(n) * 8192);
     Buf<float> lse(size_t(n) * 64), g(lse.n);
-    pipeline.attend(qkv.p, y.p, lse.p);
+    pipeline.attend(qkv.p, y.p, lse.p, seq.blocks);
     qkv = {};
     auto gw = read<float>(ck, k + "linear_g.weight", C * 64 * (multi ? 3 : 1)),
          sinks = read<float>(ck, k + "sinks", 64);
     auto input = convert<float>(a.inp.p, a.inp.n);
     linearF32(input.p, gw.p, g.p, seq, C, 64, multi);
     input = {};
-    gateSink<<<grid(y.n), 256>>>(y.p, lse.p, sinks.p, g.p, y.n);
+    gateSink<<<grid(y.n / 4), 256>>>(y.p, lse.p, sinks.p, g.p, y.n);
     a.finish(state, projection(ck, k + "linear_proj", y.p, n, 8192, C, sizes));
 }
 void mlpBlock(const Checkpoint &ck, const string &p, bool dense, const Sequence &seq, B *state,
@@ -309,7 +320,14 @@ Latents denoise(const fs::path &root, const Layout &l, const vector<float> &text
     ck.index(root / "base");
     validateNV(ck);
     require(o.steps > 0 && o.steps <= 100 && text.size() == size_t(l.text) * 5120, "sampler inputs");
-    Sequence seq(l);
+    Sequence seq(l, o);
+    if (o.videoKeep != 100) {
+        if (seq.blocks.active())
+            fprintf(stderr, "experimental sparse attention, %d/%d video blocks per query head\n", seq.blocks.keep,
+                    seq.blocks.count);
+        else
+            fprintf(stderr, "using full attention, video block count outside sparse range or all blocks kept\n");
+    }
     Adapters adapter(ck);
     ExpertPipeline pipeline(ck, o, seq.n);
     auto noise = [&](size_t n, uint64_t stream) {

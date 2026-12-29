@@ -13,7 +13,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 add_library(magi2 STATIC
-    third_party/json11/json11.cpp src/tokenizer.cpp src/attention.cu
+    third_party/json11/json11.cpp src/tokenizer.cpp src/attention.cu src/video_blocks.cu
     src/checkpoint.cpp src/experts.cu src/stream.cpp src/host.cpp src/text.cu src/transformer.cu
     src/video.cu src/image.cu src/audio.cu src/media.cpp src/pipeline.cpp)
 target_include_directories(magi2 PUBLIC include third_party/json11 PRIVATE third_party/flashinfer)

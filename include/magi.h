@@ -38,11 +38,15 @@ struct Options {
     string path, prompt, image, output = "clip.mp4";
     int width = 896, height = 512, steps = 16, device = 0;
     int expertGpus = 1, cpuHeads = 0, cpuThreads = 0;
+    int videoKeep = 100; // Percentage of full video KV blocks, before local safeguards.
     bool streamWeights = false, autoHeads = false;
     int ssdCacheGiB = -1; // automatic, otherwise cap the host tier of the disk reader
     double seconds = 5, fps = 12.5;
     uint64_t seed = 42;
     std::function<void(const string &, int)> progress;
+    void validateVideoKeep() const {
+        require(videoKeep >= 1 && videoKeep <= 100, "--video-keep expects 1..100 percent");
+    }
 };
 struct Layout {
     int width, height, frames, audio, text, tail;

@@ -5,7 +5,8 @@
 
 namespace magi::cli {
 constexpr const char *engineHelp =
-    "--device 0 --expert-gpus 1 --cpu-heads 0..16|auto --cpu-threads N --stream-weights --ssd-cache GiB|auto";
+    "--device 0 --expert-gpus 1 --cpu-heads 0..16|auto --cpu-threads N --stream-weights --ssd-cache GiB|auto "
+    "--video-keep 1..100";
 
 template <class T> T number(const string &s) {
     std::istringstream in(s);
@@ -34,7 +35,10 @@ template <class F> bool parse(int argc, char **argv, Options &o, F extra) {
             o.device = number<int>(v);
         else if (k == "--expert-gpus")
             o.expertGpus = number<int>(v);
-        else if (k == "--cpu-heads") {
+        else if (k == "--video-keep") {
+            o.videoKeep = number<int>(v);
+            o.validateVideoKeep();
+        } else if (k == "--cpu-heads") {
             o.autoHeads = v == "auto";
             o.cpuHeads = o.autoHeads ? 0 : number<int>(v);
         } else if (k == "--cpu-threads")

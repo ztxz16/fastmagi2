@@ -584,10 +584,10 @@ struct ExpertPipeline::Impl {
     }
     // Split whole GQA groups so each local head sees every key/value row.
     // The batch/sequence axis stays intact, including non-tile-aligned tails.
-    void attend(B *qkv, B *y, float *lse) {
+    void attend(B *qkv, B *y, float *lse, VideoBlocks blocks) {
         int n = rows;
         if (!splitAttention)
-            return attention(qkv, qkv + 8192, qkv + 9216, y, lse, n, 64, 8, 10240);
+            return attention(qkv, qkv + 8192, qkv + 9216, y, lse, n, 64, 8, 10240, blocks);
         int parts = workers.size() + 1, q = 8192 / parts, kv = 1024 / parts, stride = q + 2 * kv;
         size_t act = size_t(n) * q, logits = act / 128;
         Buf<B> packed(size_t(n) * stride * (parts - 1)), out(act * parts);
@@ -604,7 +604,7 @@ struct ExpertPipeline::Impl {
         }
         parallel([&](Shard &s, int rank) {
             if (!rank)
-                return attention(qkv, qkv + 8192, qkv + 9216, out.p, logsum.p, n, 64 / parts, 8 / parts, 10240);
+                return attention(qkv, qkv + 8192, qkv + 9216, out.p, logsum.p, n, 64 / parts, 8 / parts, 10240, blocks);
             Buf<B> data(size_t(n) * stride), z(act);
             Buf<float> denom(logits);
             // A default-stream peer copy can wait on the primary GPU's
@@ -613,7 +613,7 @@ struct ExpertPipeline::Impl {
             GPU(cudaMemcpyPeerAsync(data.p, s.device, packed.p + size_t(rank - 1) * data.n, s.owner,
                                     data.n * sizeof(B), s.peer.stream));
             GPU(cudaStreamSynchronize(s.peer.stream));
-            attention(data.p, data.p + q, data.p + q + kv, z.p, denom.p, n, 64 / parts, 8 / parts, stride);
+            attention(data.p, data.p + q, data.p + q + kv, z.p, denom.p, n, 64 / parts, 8 / parts, stride, blocks);
             GPU(cudaMemcpyPeerAsync(out.p + act * rank, s.owner, z.p, s.device, act * sizeof(B)));
             GPU(cudaMemcpyPeerAsync(logsum.p + logits * rank, s.owner, denom.p, s.device,
                                     logits * sizeof(float)));
@@ -630,8 +630,8 @@ struct ExpertPipeline::Impl {
 ExpertPipeline::ExpertPipeline(Checkpoint &ck, const Options &o, int n)
     : impl(std::make_unique<Impl>(ck, o, n)) {}
 ExpertPipeline::~ExpertPipeline() = default;
-void ExpertPipeline::attend(B *qkv, B *y, float *lse) {
-    impl->attend(qkv, y, lse);
+void ExpertPipeline::attend(B *qkv, B *y, float *lse, VideoBlocks blocks) {
+    impl->attend(qkv, y, lse, blocks);
 }
 void ExpertPipeline::run(int layer, const B *input, B *out) {
     impl->run(layer - 2, input, out);

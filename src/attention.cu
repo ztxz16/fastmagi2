@@ -1,13 +1,12 @@
 // FlashInfer adapter, based on FastH3. Keep the denominator in FP32.
 // The sink has no V vector and its logit is in natural logarithm units.
-#include <cuda_bf16.h>
+#include "device.cuh"
 #include <cuda_fp16.h>
 #include <stdexcept>
 #include "attention/prefill.cuh"
 #include "attention/default_prefill_params.cuh"
 #include "attention/variants.cuh"
 namespace magi {
-using B = __nv_bfloat16;
 using Params = flashinfer::SinglePrefillParams<B, B, B>;
 struct Dense : flashinfer::DefaultAttention<false, false, false, false> {
     using DefaultAttention::DefaultAttention;
@@ -15,10 +14,91 @@ struct Dense : flashinfer::DefaultAttention<false, false, false, false> {
     REGISTER_OUTPUT_TRANSFORM(params, output, batch_idx, qo_idx, qo_head_idx, m, d, scale,
                               { return output * ((m != -flashinfer::math::inf && d > 0.f) ? 1.f / d : 0.f); })
 };
-void attention(B *q, B *k, B *v, B *o, float *lse, int n, int heads, int kvHeads, int stride) {
+namespace {
+constexpr int page = VideoBlocks::size;
+struct Paged : flashinfer::BatchPrefillPagedParams<B, B, B, int> {
+    using BatchPrefillPagedParams::BatchPrefillPagedParams;
+    VideoSample sample;
+    unsigned sampleEnd;
+};
+struct Weighted : Dense {
+    using Dense::Dense;
+    // A sampled page represents several lower-ranked pages. Add log(weight)
+    // before softmax so the output and the sink's log-sum-exp agree.
+    REGISTER_LOGITS_TRANSFORM(params, logits, batch_idx, qo_idx, kv_idx, qo_head_idx, kv_head_idx, {
+        return logits + (kv_idx >= params.sample.begin && kv_idx < params.sampleEnd ? params.sample.bias : 0.f);
+    })
+};
+
+// Each query page is a separate noncausal request. Keep the original Q/O
+// strides, and point each query head at its own list of pages of the shared KV.
+__global__ void pageTable(int *ptr, int count, int pages, int last) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i > count)
+        return;
+    int span = count + 1;
+    ptr[i] = i * page;
+    ptr[span + i] = i * pages;
+    ptr[2 * span + i] = last;
+    ptr[3 * span + i] = i;
+    ptr[4 * span + i] = 0;
+}
+
+__global__ __launch_bounds__(128) void attendPages(const FLASHINFER_GRID_CONSTANT Paged params, int first,
+                                                   int pitch, const VideoSample *samples) {
     using namespace flashinfer;
-    Params p(q, k, v, nullptr, o, lse, nullptr, heads, kvHeads, n, n, stride, 128, stride, 128, 128, -1, 0,
-             1.f / sqrtf(128.f), 1, 10000);
+    using T = KernelTraits<MaskMode::kNone, page, 2, 2, 8, 8, 4, 1, PosEncodingMode::kNone, B, B, B, float, int,
+                           Weighted>;
+    extern __shared__ __align__(16) uint8_t smem[];
+    auto &storage = *reinterpret_cast<typename T::SharedStoragePaged *>(smem);
+    static_assert(sizeof(storage) <= 49152);
+    Paged p = params;
+    p.sample = samples[blockIdx.z * gridDim.x + blockIdx.x];
+    p.paged_kv.indices += blockIdx.z * pitch;
+    BatchPrefillWithPagedKVCacheDevice<T>(p, storage, threadIdx, blockIdx.x, first + blockIdx.z, p.num_qo_heads);
+}
+
+void sparseVideo(B *q, B *k, B *v, B *o, float *lse, int n, int heads, int stride, VideoBlocks plan) {
+    using namespace flashinfer;
+    int count = plan.count, span = count + 1;
+    int pages = plan.keep + (n + page - 1) / page - count;
+    Buf<int> meta(5 * span), indices(8 * count * pages);
+    Buf<float> scores(8 * count * count);
+    Buf<B> means(9 * count * 128);
+    Buf<VideoSample> samples(8 * count);
+    pageTable<<<grid(span), 256>>>(meta.p, count, pages, (n - 1) % page + 1);
+    // Reuse the selection workspace across GQA groups. No KV copies or token masks.
+    for (int h = 0; h < heads; h += 8) {
+        int kv = (h / 8) * 128;
+        selectVideoBlocks(q + h * 128, k + kv, stride, plan, scores.p, means.p, indices.p, pages, samples.p);
+        const int64_t strides[] = {page * stride, stride, 0};
+        paged_kv_t<B, int> cache(heads, page, 128, count, QKVLayout::kNHD, k + kv, v + kv, strides, indices.p,
+                                 meta.p + span, meta.p + 2 * span);
+        Paged p(q, cache, nullptr, meta.p, nullptr, nullptr, o, lse, nullptr, heads, stride, 128, -1, 0,
+                1.f / sqrtf(128.f), 1, 10000);
+        p.sampleEnd = plan.keep * page;
+        p.o_indptr = meta.p;
+        p.request_indices = meta.p + 3 * span;
+        p.qo_tile_indices = p.kv_tile_indices = meta.p + 4 * span;
+        p.kv_chunk_size_ptr = meta.p + span + 1;
+        attendPages<<<dim3(count, 1, 8), dim3(32, 4), 49152>>>(p, h, count * pages, samples.p);
+        GPU(cudaGetLastError());
+    }
+}
+} // namespace
+
+void attention(B *q, B *k, B *v, B *o, float *lse, int n, int heads, int kvHeads, int stride, VideoBlocks plan) {
+    using namespace flashinfer;
+    int prefix = 0;
+    if (plan.active()) {
+        sparseVideo(q, k, v, o, lse, n, heads, stride, plan);
+        prefix = plan.count * page;
+        q += size_t(prefix) * stride;
+        o += size_t(prefix) * heads * 128;
+        lse += prefix * heads;
+    }
+    Params p(q, k, v, nullptr, o, lse, nullptr, heads, kvHeads, n - prefix, n, stride, 128, stride, 128, 128, -1,
+             0, 1.f / sqrtf(128.f), 1, 10000);
     auto err = SinglePrefillWithKVCacheDispatched<128, 128, PosEncodingMode::kNone, false, MaskMode::kNone, Dense,
                                                   Params, false>(p, nullptr, 0);
     if (err != cudaSuccess)
