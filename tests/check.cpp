@@ -48,6 +48,86 @@ void testAdaptiveBudget() {
     }
 }
 
+// Generate page means directly so even the largest supported video can be
+// tested without allocating gigabytes of per-token inputs.
+void testLongSelection() {
+    using namespace magi;
+    for (int n : {2049, 5287, 21150}) {
+        VideoBlocks plan{n, (n + 4) / 5, 80, 3600, 29};
+        const int pages = plan.keep + 2;
+        vector<B> host(size_t(9) * n * 128, B(0.f));
+        for (int q = 0; q < n; ++q)
+            host[(n + q) * 128] = B(1.f);
+        host[(8 * n + n / 2) * 128] = B(128.f);
+        VideoSelector selector(plan, pages);
+        GPU(cudaMemcpy(selector.means.p, host.data(), host.size() * sizeof(B), cudaMemcpyHostToDevice));
+        // A short tile between full tiles must not affect the next sort.
+        for (int first : {0, n - 3, plan.tile()}) {
+            const int rows = selector.select(first);
+            require(rows == std::min(plan.tile(), n - first), "query tile size");
+            auto selected = selector.indices.host();
+            auto meta = selector.samples.host();
+            for (int i = 0; i < rows * 8; ++i) {
+                if (i % rows >= 7 && i % rows != rows - 1)
+                    continue;
+                int q = first + i % rows;
+                vector<int> expected, other;
+                for (int k = 0; k < n; ++k) {
+                    int d = std::abs(k - q) * 128;
+                    bool force = k < 29 || std::min(d, std::abs(d - 3600)) <= 208;
+                    if (force)
+                        expected.push_back(k);
+                    else if (i / rows != 1 || k != n / 2)
+                        other.push_back(k);
+                }
+                if (i / rows == 1)
+                    expected.push_back(n / 2);
+                int top = int(expected.size()), rest = plan.keep - top;
+                require(meta[i].begin == top * 128u &&
+                            std::abs(meta[i].bias - std::sqrt(128.) * std::log(double(n - top) / rest)) < 1e-5,
+                        "long page sample correction");
+                for (int j = 0; j < rest; ++j)
+                    expected.push_back(other[(2 * j + 1) * (n - top) / (2 * rest)]);
+                expected.push_back(n);
+                expected.push_back(n + 1);
+                require(std::equal(expected.begin(), expected.end(), selected.begin() + i * pages),
+                        "long page global ranks, protected neighborhood or suffix");
+            }
+        }
+    }
+}
+
+// A partially filled final tile exercises all three base offsets (Q, O,
+// LSE). Only the dense suffix has nonzero V. With uniform logits, the
+// sampling correction must recover exactly the original token count.
+void testLongAttention() {
+    using namespace magi;
+    constexpr int count = 2049, tail = 141, n = count * 128 + tail, stride = 1280;
+    VideoBlocks plan{count, 21, 80, 3600, 0};
+    Buf<B> input(size_t(n) * stride), out(size_t(n) * 1024);
+    Buf<float> lse(n * 8);
+    input.clear();
+    vector<B> ones(tail * 128, B(1.f));
+    GPU(cudaMemcpy2D(input.p + count * 128 * stride + 1152, stride * sizeof(B), ones.data(), 128 * sizeof(B),
+                     128 * sizeof(B), tail, cudaMemcpyHostToDevice));
+    for (bool sage : {false, true}) {
+        if (sage && !supportsSageAttention())
+            break;
+        plan.sage = sage;
+        out.clear();
+        lse.clear();
+        attention(input.p, input.p + 1024, input.p + 1152, out.p, lse.p, n, 8, 1, stride, plan);
+        for (float z : lse.host())
+            require(std::abs(z - std::log2(float(n))) < .0005f, "long sparse normalizer");
+        for (int i : {0, plan.tile() * 128 - 1, plan.tile() * 128, count * 128 - 1, n - 1}) {
+            B values[1024];
+            GPU(cudaMemcpy(values, out.p + i * 1024, sizeof(values), cudaMemcpyDeviceToHost));
+            for (auto v : values)
+                require(std::abs(float(v) * n / tail - 1.f) < .01f, "long sparse dense suffix mass");
+        }
+    }
+}
+
 void testVideoBlocks() {
     using namespace magi;
     Options o;
@@ -148,6 +228,65 @@ void testVideoBlocks() {
     }
 }
 
+void testSageAttention() {
+    using namespace magi;
+    if (!supportsSageAttention())
+        return;
+    constexpr int count = 32, heads = 16, stride = 2560, prefix = count * 128;
+    // Two GQA groups, a nonzero key mean, zero Q rows, a zero V channel,
+    // and both possible final 64-key subtiles. The suffix must stay BF16.
+    unsigned rng = 123;
+    auto next = [&]() {
+        rng = 1664525u * rng + 1013904223u;
+        return float(rng >> 16) / 32768.f - 1.f;
+    };
+    for (int tail : {17, 64, 65, 128}) {
+        int n = prefix + tail;
+        vector<B> x(n * stride);
+        for (int r = 0; r < n; ++r) {
+            for (int j = 0; j < stride; ++j) {
+                float f = next();
+                if (j < 2048)
+                    f = r % 64 ? f + .25f : 0;
+                else if (j < 2304)
+                    f += j < 2176 ? 1.f : -1.f;
+                else if (j % 128 == 0)
+                    f = 0;
+                x[r * stride + j] = B(f);
+            }
+        }
+        Buf<B> qkv(x), out(size_t(n) * heads * 128);
+        Buf<float> lse(n * heads);
+        VideoBlocks plan{count, 20, 40, 960, 8};
+        auto run = [&](bool sage) {
+            plan.sage = sage;
+            attention(qkv.p, qkv.p + 2048, qkv.p + 2304, out.p, lse.p, n, heads, 2, stride, plan);
+        };
+        run(false);
+        auto ref = out.host();
+        auto logs = lse.host();
+        run(true);
+        auto got = out.host();
+        auto qlogs = lse.host();
+        double error = 0, norm = 0, shift = 0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            double v = float(ref[i]), diff = float(got[i]) - v;
+            norm += v * v;
+            error += diff * diff;
+            if (i >= prefix * heads * 128)
+                require(!diff, "Sage changed dense suffix");
+        }
+        for (size_t i = 0; i < logs.size(); ++i) {
+            double d = qlogs[i] - logs[i];
+            shift += d * d;
+            if (i >= prefix * heads)
+                require(!d, "Sage changed suffix LSE");
+        }
+        require(std::sqrt(error / norm) < .06 && std::sqrt(shift / logs.size()) < .03,
+                "sparse Sage attention output or sink correction");
+    }
+}
+
 void testStreaming() {
     using namespace magi;
     // Start mid-sector, cross several DMA buffers and end exactly at EOF.
@@ -226,6 +365,9 @@ int main(int argc, char **argv) try {
     testAttention();
     testVideoBlocks();
     testAdaptiveBudget();
+    testLongSelection();
+    testLongAttention();
+    testSageAttention();
     testStreaming();
     std::cout << "NVFP4, router, QK, GQA and streamed expert transfers passed" << std::endl;
     if (argc > 1) {

@@ -36,6 +36,11 @@ int main() try {
     reject({"test", "--video-keep", "0"});
     reject({"test", "--video-keep", "101"});
     reject({"test", "--video-keep", "0.5"});
+    require(!o.sageAttention && parse({"test", "--sage-attention", "--video-keep", "20"}).sageAttention &&
+                parse({"test", "--video-keep", "20", "--sage-attention"}).sageAttention,
+            "Sage is opt-in and independent of argument order");
+    reject({"test", "--sage-attention"});
+    reject({"test", "--video-keep", "100", "--sage-attention"});
     reject({"test", "--device", "0oops"});
     reject({"test", "--cpu-heads", "1.5"});
     reject({"test", "--expert-gpus"});
