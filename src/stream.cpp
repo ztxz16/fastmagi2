@@ -91,7 +91,10 @@ struct Slot {
     ExpertSlice slice{};
 };
 size_t workspaceBytes(int rows) {
-    return 5 * GiB + size_t(rows) * 160000 + size_t(std::min(rows, 24576)) * 112000;
+    // Eight routes per row, each with BF16 input, activated W1 and W2 output.
+    // Leave another 8 KiB per row for routing and temporary buffers.
+    constexpr size_t perRow = 8 * (512 + 2048 + 512) * sizeof(B) + 8192;
+    return 5 * GiB + size_t(rows) * 160000 + size_t(std::min(rows, expertChunk)) * perRow;
 }
 void uploadHeads(const Checkpoint &ck, int layer, int first, int n, Slot &s, cudaStream_t stream,
                  DiskReader *disk, bool resident = false, const ExpertUse *repair = nullptr) {
@@ -112,6 +115,8 @@ void uploadHeads(const Checkpoint &ck, int layer, int first, int n, Slot &s, cud
     auto &a = s.slice;
     a.first = first;
     a.count = n;
+    if (first)
+        a.outputHeads = n;
     // The host tier covers the prefix of the bank. Give precedence to
     // scales (always required), then to the finer-grained W2 reads.
     a.gateScale = copy("W_gate_up.weight_scale", gateBytes / 8);
@@ -327,6 +332,7 @@ int tune(const Checkpoint &ck, const Options &o, int rows, const B *x, Worker &w
     size_t reserve = workspaceBytes(rows);
     double cacheHeads = o.steps > 1 && free > reserve ? double(free - reserve) / perHead / layers : 0.;
     Slot bank;
+    bank.slice.outputHeads = 1;
     bank.bytes = Buf<U>(perHead);
     Buf<B> scratch(size_t(rows) * width);
     auto evaluate = [](auto fn) {

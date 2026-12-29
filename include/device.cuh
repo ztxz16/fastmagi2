@@ -140,7 +140,10 @@ struct ExpertSlice {
     const U *gate, *gateScale, *down, *downScale;
     const float *gateGlobal, *downGlobal;
     int first, count;
+    // The calibration probe reads a full input but writes a single head.
+    int inputHeads = 16, outputHeads = 16;
 };
+constexpr int expertChunk = 24576;
 struct HostBatch;
 void routeHost(const Checkpoint &, const string &, const B *, HostBatch &);
 // One byte per local expert. The mask is the union across all row chunks.

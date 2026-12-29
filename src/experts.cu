@@ -1,5 +1,7 @@
 #include "device.cuh"
+#include "expert_gemm.cuh"
 #include "host.h"
+#include <climits>
 #include <cuda_fp8.h>
 #if CUDART_VERSION >= 12080
 #include <cuda_fp4.h>
@@ -24,7 +26,7 @@ __device__ inline float scale8(U x) {
 // blocks are tiled separately for each matrix, including each expert.
 // A thread expands one complete group of sixteen values. This reuses
 // the block scale and issues two aligned 128-bit stores per group.
-template <bool masked = false>
+template <bool masked = false, bool gateUp = false>
 __global__ void unpack(Packed p, int start, B *y, size_t pairs, const U *active = nullptr) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= pairs / 8)
@@ -53,8 +55,15 @@ __global__ void unpack(Packed p, int start, B *y, size_t pairs, const U *active 
             block[t] = __floats2bfloat162_rn(s * e2m1(v >> 4), s * e2m1(v & 15));
 #endif
         }
-        reinterpret_cast<uint4 *>(y)[i * 2 + halfIndex] = *reinterpret_cast<const uint4 *>(block);
+        unsigned dst = gateUp ? expert::gateVector(i, halfIndex) : i * 2 + halfIndex;
+        reinterpret_cast<uint4 *>(y)[dst] = *reinterpret_cast<const uint4 *>(block);
     }
+}
+template <bool gateUp> void expandExperts(Packed weights, int start, Buf<B> &out, const U *active) {
+    if (active)
+        unpack<true, gateUp><<<grid(out.n / 16), 256>>>(weights, start, out.p, out.n / 2, active);
+    else
+        unpack<false, gateUp><<<grid(out.n / 16), 256>>>(weights, start, out.p, out.n / 2);
 }
 Buf<B> expandProjection(const Checkpoint &ck, const string &name, int n, int k) {
     const auto &w = ck.at(name + ".weight");
@@ -68,83 +77,46 @@ Buf<B> expandProjection(const Checkpoint &ck, const string &name, int n, int k) 
     unpack<<<grid(result.n / 16), 256>>>({data.p, scales.p, global.p, n, k}, 0, result.p, result.n / 2);
     return result;
 }
-constexpr int E = 256, D = 512, K = 8, F = 2048, Heads = 16;
-// One group per nonempty expert. The row ranges are exact, with no padding.
-// This keeps the original BF16 operands and FP32 accumulation.
-bool grouped(const B *x, const B *w, B *y, int in, int out, const vector<int> &cnt, const vector<int> &offsets) {
-#if CUBLAS_VERSION >= 120500
-    cublasOperation_t ta[E], tb[E];
-    int m[E], n[E], k[E], size[E];
-    float a[E], b[E];
-    vector<const B *> ptr(3 * E);
-    int groups = 0;
-    for (int i = 0; i < E; i++)
-        if (cnt[i]) {
-            int j = groups++;
-            ta[j] = CUBLAS_OP_T;
-            tb[j] = CUBLAS_OP_N;
-            m[j] = out;
-            n[j] = cnt[i];
-            k[j] = in;
-            size[j] = 1;
-            a[j] = 1;
-            b[j] = 0;
-            ptr[j] = w + size_t(i) * out * in;
-            ptr[E + j] = x + size_t(offsets[i]) * in;
-            ptr[2 * E + j] = y + size_t(offsets[i]) * out;
-        }
-    if (groups < 2)
-        return false;
-    Buf<void *> d(3 * E, ptr.data());
-    auto rc = cublasGemmGroupedBatchedEx(handle(), ta, tb, m, n, k, a, d.p, CUDA_R_16BF, k, d.p + E, CUDA_R_16BF,
-                                         k, b, d.p + 2 * E, CUDA_R_16BF, m, groups, size, CUBLAS_COMPUTE_32F);
-    if (rc == CUBLAS_STATUS_NOT_SUPPORTED)
-        return false;
-    blas(rc);
-    return true;
-#else
-    return false;
-#endif
-}
-__global__ void toRouter(const B *x, float *y, int head, size_t size) {
+constexpr int E = 256, D = expert::input, K = 8, F = expert::hidden, Heads = 16;
+__global__ void toRouter(const B *x, float *y, int head, int stride, size_t size) {
     size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
     if (i < size)
-        y[i] = float(x[(i / D * Heads + head) * D + i % D]);
+        y[i] = float(x[(i / D * stride + head) * D + i % D]);
 }
 __global__ void route(const float *score, const float *bias, float *prob, int *ids, int *counts) {
     int i = threadIdx.x, r = blockIdx.x;
-    __shared__ float s[E];
-    __shared__ int idx[E];
+    __shared__ int winners[E / 32];
     float p = sigmoid(score[r * E + i]), b = p + bias[i];
-    float den = 0;
+    // Map finite float scores to signed integer order for warp reduction.
+    // Treat both zeros equally and break ties by the original expert ID.
+    int bits = b == 0.f ? 0 : __float_as_int(b);
+    int key = bits ^ ((bits >> 31) & 0x7fffffff);
     for (int k = 0; k < K; ++k) {
-        s[i] = b;
-        idx[i] = i;
+        int local = __reduce_max_sync(0xffffffff, key);
+        if (!(i % 32))
+            winners[i / 32] = local;
         __syncthreads();
-        for (int a = E / 2; a; a /= 2) {
-            if (i < a && (s[i + a] > s[i] || (s[i + a] == s[i] && idx[i + a] < idx[i]))) {
-                s[i] = s[i + a];
-                idx[i] = idx[i + a];
-            }
-            __syncthreads();
-        }
-        if (idx[0] == i) {
+        int candidate = winners[i % (E / 32)];
+        int best = __reduce_max_sync(0xffffffff, candidate);
+        int warp = __ffs(__ballot_sync(0xffffffff, candidate == best)) - 1;
+        int lane = __ffs(__ballot_sync(0xffffffff, key == best)) - 1;
+        if (i / 32 == warp && i % 32 == lane) {
             ids[r * K + k] = i;
             prob[r * K + k] = p;
-            b = -INFINITY;
+            key = INT_MIN;
             if (counts)
                 atomicAdd(counts + i, 1);
         }
         __syncthreads();
     }
     if (i == 0) {
+        float den = 0;
         for (int k = 0; k < K; k++)
             den += prob[r * K + k];
         for (int k = 0; k < K; k++)
             prob[r * K + k] = prob[r * K + k] / fmaxf(den, 1e-12f) * 5.16f;
     }
 }
-constexpr int chunk = 24576;
 struct Router {
     Buf<float> weights, bias;
     Router(const Checkpoint &ck, const string &p)
@@ -154,16 +126,16 @@ struct Router {
         Buf<float> probs;
         Buf<int> ids;
     };
-    Result run(const B *x, int n, int h, int *counts = nullptr) const {
+    Result run(const B *x, int n, int h, int *counts = nullptr, int stride = Heads, int first = 0) const {
         Buf<float> input(n * D), scores(n * E);
         Result result{Buf<float>(n * K), Buf<int>(n * K)};
-        toRouter<<<grid(input.n), 256>>>(x, input.p, h, input.n);
+        toRouter<<<grid(input.n), 256>>>(x, input.p, h - first, stride, input.n);
         mm(input.p, weights.p + h * E * D, scores.p, n, D, E);
         route<<<n, E>>>(scores.p, bias.p + h * E, result.probs.p, result.ids.p, counts);
         return result;
     }
 };
-__global__ void reorder(const B *x, B *packed, int *ids, int *offsets, int h) {
+__global__ void reorder(const B *x, B *packed, int *ids, int *offsets, int h, int stride) {
     int r = blockIdx.x;
     __shared__ int pos;
     if (!threadIdx.x) {
@@ -172,7 +144,7 @@ __global__ void reorder(const B *x, B *packed, int *ids, int *offsets, int h) {
     }
     __syncthreads();
     reinterpret_cast<uint4 *>(packed + size_t(pos) * D)[threadIdx.x] =
-        reinterpret_cast<const uint4 *>(x + (size_t(r / K) * Heads + h) * D)[threadIdx.x];
+        reinterpret_cast<const uint4 *>(x + (size_t(r / K) * stride + h) * D)[threadIdx.x];
 }
 __global__ void combine(const B *result, B *y, const float *prob, const int *ids, int h, int stride) {
     int r = blockIdx.x, i = threadIdx.x;
@@ -186,8 +158,7 @@ __global__ void swiglu7(const B *x, B *y, int dim, size_t n) {
     size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
     if (i < n) {
         size_t t = (i / dim) * 2 * dim + i % dim;
-        float g = fminf(float(x[t]), 7.f), v = fminf(7.f, fmaxf(-7.f, float(x[t + dim])));
-        y[i] = B(g * sigmoid(1.702f * g) * (v + 1));
+        y[i] = B(expert::activate(x[t], x[t + dim]));
     }
 }
 Buf<B> projection(const Checkpoint &ck, const string &name, const B *x, int rows, int in, int out,
@@ -206,6 +177,7 @@ Buf<B> projection(const Checkpoint &ck, const string &name, const B *x, int rows
 void expertHeads(const Checkpoint &ck, const string &prefix, const ExpertSlice &bank, const B *x, B *out,
                  int rows, ExpertUse *used, const BeforeExperts &before) {
     Router router(ck, prefix);
+    const int first = bank.inputHeads == Heads ? 0 : bank.first;
     struct Routes {
         Router::Result result;
         vector<int> counts;
@@ -213,24 +185,30 @@ void expertHeads(const Checkpoint &ck, const string &prefix, const ExpertSlice &
     auto plan = [&](int i, int start) {
         Buf<int> counts(E);
         counts.clear();
-        auto result =
-            router.run(x + size_t(start) * Heads * D, std::min(rows - start, chunk), bank.first + i, counts.p);
+        auto result = router.run(x + size_t(start) * bank.inputHeads * D, std::min(rows - start, expertChunk),
+                                 bank.first + i, counts.p, bank.inputHeads, first);
         auto cnt = counts.host();
         if (used)
             for (int e = 0; e < E; ++e)
                 (*used)[i * E + e] |= cnt[e] != 0;
         return Routes{std::move(result), std::move(cnt)};
     };
-    // Only speculative disk prefetch needs all exact routes before GEMM.
-    // Reuse those routes, including their original per-chunk row order.
+    // A single chunk gives an exact activity mask at bounded cost. Skip
+    // unpacking unused experts even when all weights are already resident.
+    // Disk prefetch also needs the union of all chunks before the first GEMM.
+    const bool preplan = before || rows <= expertChunk;
+    ExpertUse local{};
     vector<Routes> planned;
     Buf<U> active;
-    if (before) {
-        require(used, "missing expert activity mask");
+    if (preplan) {
+        require(!before || used, "missing expert activity mask");
+        if (!used)
+            used = &local;
         for (int i = 0; i < bank.count; ++i)
-            for (int start = 0; start < rows; start += chunk)
+            for (int start = 0; start < rows; start += expertChunk)
                 planned.push_back(plan(i, start));
-        before(*used);
+        if (before)
+            before(*used);
         active = Buf<U>(bank.count * E, used->data());
     }
     size_t next = 0;
@@ -239,18 +217,12 @@ void expertHeads(const Checkpoint &ck, const string &prefix, const ExpertSlice &
     for (int iHead = 0; iHead < bank.count; ++iHead) {
         int h = bank.first + iHead;
         Buf<B> gw(size_t(E) * 2 * F * D), dw(size_t(E) * D * F);
-        auto expand = [&](const Packed &p, Buf<B> &w) {
-            if (active.p)
-                unpack<true><<<grid(w.n / 16), 256>>>(p, iHead * E, w.p, w.n / 2, active.p);
-            else
-                unpack<><<<grid(w.n / 16), 256>>>(p, iHead * E, w.p, w.n / 2);
-        };
-        expand({bank.gate, bank.gateScale, bank.gateGlobal, 2 * F, D}, gw);
-        expand({bank.down, bank.downScale, bank.downGlobal, D, F}, dw);
-        for (int start = 0; start < rows; start += chunk) {
-            int n = std::min(rows - start, chunk);
-            size_t base = size_t(start) * Heads * D;
-            auto routes = before ? std::move(planned[next++]) : plan(iHead, start);
+        expandExperts<true>({bank.gate, bank.gateScale, bank.gateGlobal, 2 * F, D}, iHead * E, gw, active.p);
+        expandExperts<false>({bank.down, bank.downScale, bank.downGlobal, D, F}, iHead * E, dw, active.p);
+        for (int start = 0; start < rows; start += expertChunk) {
+            int n = std::min(rows - start, expertChunk);
+            size_t base = size_t(start) * bank.inputHeads * D;
+            auto routes = preplan ? std::move(planned[next++]) : plan(iHead, start);
             auto &[probs, ids] = routes.result;
             auto &cnt = routes.counts;
             vector<int> prefixSum(E + 1);
@@ -258,23 +230,14 @@ void expertHeads(const Checkpoint &ck, const string &prefix, const ExpertSlice &
                 prefixSum[i + 1] = prefixSum[i] + cnt[i];
             require(prefixSum[E] == n * K, "invalid route count");
             Buf<int> offsets(prefixSum);
-            Buf<B> packed(n * K * D), first(size_t(n) * K * 2 * F), hidden(size_t(n) * K * F), result(n * K * D);
-            reorder<<<n * K, D / 8>>>(x + base, packed.p, ids.p, offsets.p, h);
-            if (!grouped(packed.p, gw.p, first.p, D, 2 * F, cnt, prefixSum))
-                for (int i = 0; i < E; ++i)
-                    if (cnt[i]) {
-                        size_t a = prefixSum[i];
-                        mm(packed.p + a * D, gw.p + size_t(i) * 2 * F * D, first.p + a * 2 * F, cnt[i], D, 2 * F);
-                    }
-            swiglu7<<<grid(hidden.n), 256>>>(first.p, hidden.p, F, hidden.n);
-            for (int i = 0; i < E; ++i)
-                if (cnt[i]) {
-                    size_t a = prefixSum[i];
-                    mm(hidden.p + a * F, dw.p + size_t(i) * F * D, result.p + a * D, cnt[i], F, D);
-                }
-            int stride = bank.first ? bank.count : Heads;
-            combine<<<n, D>>>(result.p, out + size_t(start) * stride * D, probs.p, ids.p, bank.first ? iHead : h,
-                              stride);
+            expert::Plan schedule(prefixSum);
+            Buf<B> packed(n * K * D), hidden(size_t(n) * K * F), result(n * K * D);
+            reorder<<<n * K, D / 8>>>(x + base, packed.p, ids.p, offsets.p, h - first, bank.inputHeads);
+            schedule.gateUp(packed.p, gw.p, hidden.p);
+            schedule.down(hidden.p, dw.p, result.p);
+            int stride = bank.outputHeads;
+            combine<<<n, D>>>(result.p, out + size_t(start) * stride * D, probs.p, ids.p,
+                              stride == Heads ? h : iHead, stride);
         }
     }
 }
@@ -285,8 +248,8 @@ void routeHost(const Checkpoint &ck, const string &prefix, const B *x, HostBatch
                      cudaMemcpyDeviceToHost));
     Router router(ck, prefix);
     for (int h = first; h < Heads; h++) {
-        for (int start = 0; start < batch.rows; start += chunk) {
-            int n = std::min(batch.rows - start, chunk);
+        for (int start = 0; start < batch.rows; start += expertChunk) {
+            int n = std::min(batch.rows - start, expertChunk);
             size_t pos = (size_t(h - first) * batch.rows + start) * K;
             auto [probs, ids] = router.run(x + size_t(start) * Heads * D, n, h);
             GPU(cudaMemcpy(batch.probs.data() + pos, probs.p, probs.n * sizeof(float), cudaMemcpyDeviceToHost));
@@ -310,7 +273,72 @@ void validateNV(const Checkpoint &ck) {
     }
 }
 #ifdef MAGI_SELF_TESTS
+namespace {
+Buf<B> testData(size_t size, unsigned seed) {
+    vector<B> v(size);
+    for (auto &value : v) {
+        seed = seed * 1664525u + 1013904223u;
+        value = B((int(seed >> 27) - 16) / 24.f);
+    }
+    return Buf<B>(v);
+}
+void testGateUp() {
+    // Exercise a nonzero bank offset, an empty expert and partial row tiles.
+    const vector<int> offsets{0, 3, 3, 134, 262};
+    int n = offsets.back();
+    auto x = testData(n * D, 7);
+    constexpr size_t matrix = 2 * F * D;
+    vector<U> raw(5 * matrix / 2), scale(5 * matrix / 16);
+    unsigned seed = 13;
+    for (auto &v : raw) {
+        seed = seed * 1664525u + 1013904223u;
+        v = seed >> 24;
+    }
+    for (size_t i = 0; i < scale.size(); ++i)
+        scale[i] = 48 + i % 16;
+    Buf<U> bytes(raw), scales(scale), mask(vector<U>{0, 1, 0, 1, 1});
+    Buf<float> global(vector<float>{0, .025f, 0, .04f, .07f});
+    Packed weights{bytes.p, scales.p, global.p, 2 * F, D};
+    Buf<B> w(4 * matrix), tiled(w.n);
+    expandExperts<false>(weights, 1, w, nullptr);
+    Buf<B> ref(n * F), actual(n * F), tmp(n * 2 * F);
+    for (int e = 0; e + 1 < int(offsets.size()); ++e) {
+        int r = offsets[e];
+        mm(x.p + r * D, w.p + e * 2 * F * D, tmp.p + r * 2 * F, offsets[e + 1] - r, D, 2 * F);
+    }
+    swiglu7<<<grid(ref.n), 256>>>(tmp.p, ref.p, F, ref.n);
+    expert::Plan plan(offsets);
+    auto expected = ref.host();
+    for (auto active : {mask.p, static_cast<U *>(nullptr)}) {
+        tiled.clear();
+        expandExperts<true>(weights, 1, tiled, active);
+        plan.gateUp(x.p, tiled.p, actual.p);
+        auto result = actual.host();
+        require(!std::memcmp(result.data(), expected.data(), actual.n * sizeof(B)), "tiled W1 activation");
+    }
+}
+void testDown() {
+    // Include GEMV, empty experts, split-K and full tiles, and a large
+    // expert just outside the calibration range. Compare before routing sums.
+    vector<int> offsets{0};
+    for (int n : {1, 0, 3, 17, 29, 42, 65, 128, 159, 201, 262, 347, 403, 420, 1024, expert::probeRows + 1})
+        offsets.push_back(offsets.back() + n);
+    auto x = testData(size_t(offsets.back()) * F, 111), w = testData((offsets.size() - 1) * F * D, 39);
+    Buf<B> ref(size_t(offsets.back()) * D), actual(ref.n);
+    for (int e = 0; e + 1 < int(offsets.size()); ++e) {
+        int start = offsets[e];
+        mm(x.p + start * F, w.p + e * F * D, ref.p + start * D, offsets[e + 1] - start, F, D);
+    }
+    expert::Plan plan(offsets);
+    require(plan.fallback.size() >= 2, "single-row and uncalibrated W2 fallback");
+    plan.down(x.p, w.p, actual.p);
+    auto a = actual.host(), b = ref.host();
+    require(!std::memcmp(a.data(), b.data(), actual.n * sizeof(B)), "W2 accumulation order");
+}
+} // namespace
 void selftest() {
+    testGateUp();
+    testDown();
     vector<U> w(256 * 128 / 2, 0x2a), s(256 * 128 / 16);
     for (int i = 0; i < 256; i++)
         for (int j = 0; j < 8; j++)
@@ -334,6 +362,15 @@ void selftest() {
     auto pp = prob.host();
     for (int k = 0; k < 8; k++)
         require(ii[k] == k && fabsf(pp[k] - .645f) < 1e-6f, "routing test");
+    vector<float> offsets(256, -2.f);
+    vector<int> expected{201, 78, 110, 1, 32, 97, 128, 253};
+    for (int i : expected)
+        offsets[i] = -1.f;
+    offsets[201] = 0.f;
+    offsets[78] = offsets[110] = -.5f;
+    bias = Buf<float>(offsets);
+    route<<<1, 256>>>(z.p, bias.p, prob.p, ids.p, nullptr);
+    require(ids.host() == expected, "cross-warp routing ties and negative scores");
 }
 #endif
 } // namespace magi
