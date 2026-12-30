@@ -2,6 +2,10 @@
 
 MAGI-2 NVFP4 的独立 C++17 / CUDA 推理引擎，当前为开发版。支持单卡、四卡张量并行、多卡专家并行和 CPU/GPU 混合推理。可生成带音轨的文生视频和首帧图生视频，输出 H.264 + 44.1 kHz 双声道 AAC 的 MP4。推理、构建和服务都无需 Python、Torch、Diffusers 或正在运行的 FastLLM 实例。
 
+## 许可与模型使用
+
+本仓库自行编写的引擎代码按 [Apache-2.0](LICENSE) 提供。模型权重单独获取。Sand AI 的 MAGI 材料及其适用范围内的衍生模型和输出受 [MAGI 模型社区许可协议](third_party/magi/LICENSE) 约束。分发前请阅读第 IV 节，商业使用须事先取得书面许可。第三方声明见 [NOTICE](NOTICE)。
+
 ## 构建
 
 Linux、CMake 3.24+、C++17、CUDA Toolkit 12、cuBLAS、OpenSSL 开发头文件和 libcrypto、支持 libx264 和 AAC 的 FFmpeg。建议在本地高速盘放权重。BF16 路径要求 SM80 及以上。已使用 CUDA 12.9 构建同时包含 SM80、SM86、SM89、SM120 的发布版本。

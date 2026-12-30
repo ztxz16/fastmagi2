@@ -16,3 +16,5 @@ MAGI-2 was developed by SandAI. Text formatting, decoder constants and model
 architecture follow SandAI-org/MAGI-2 at bb7cae9e. See third_party/magi for
 the model agreement, notices and acknowledgments. This source tree does not
 contain any model weights. The NVFP4 conversion is by mesmertech.
+
+The MAGI model is released under the MAGI Model Community License Agreement. Copyright © 2026 SANDAI PTE. LIMITED. To the maximum extent permitted by law, the licensor shall not be liable for any claims, damages or other liability arising out of the use of this model, whether in contract, tort or otherwise.
